@@ -18,6 +18,20 @@
         any valid time, including times after a backdated event.
      7. Idempotency — re-sending an event id with the same content is a
         no-op; with different content it is refused.
+     8. Closed periods — no event, and no line, dated inside a closed
+        billing period.
+   plus handling-unit coherence, segregation, the release gate, the carrier
+   check and allocation closing.
+
+   Corrections never edit. An :error-declaration (EPCIS) names an earlier
+   event; the writer reverses that event's lines AT ITS OWN valid time, so
+   every projection reads as if it had not happened while the tx-time axis
+   keeps what the book believed. A :cycle-counting event carries counted
+   figures for a whole bin; the writer reads the book as of the count's
+   time and books each variance to :loss or :found. Both derive their lines
+   inside the transaction. `record-events!` records several events in one
+   transaction (a declaration with its corrective event, or a batch of
+   scans), each checked against the book the events before it left.
 
    Positions are given as maps of external identifiers:
      {:depositor \"D-1\"            ; :kontor.partner/external-id
@@ -138,6 +152,24 @@
            lot    (assoc :kontor.custody.position/lot lot)
            hu-e   (assoc :kontor.custody.position/hu hu-e))}))
 
+(defn- describe-position [db p]
+  (let [e (d/entity db p)
+        loc (:kontor.custody.position/location e)]
+    {:depositor (get-in e [:kontor.custody.position/depositor :kontor.partner/external-id])
+     :unit (get-in e [:kontor.custody.position/unit :kontor.custody.unit/id])
+     :item (get-in e [:kontor.custody.position/item :kontor.custody.item/sku])
+     :lot (:kontor.custody.position/lot e)
+     :hu (get-in e [:kontor.custody.position/hu :kontor.custody.hu/id])
+     :location [(get-in loc [:kontor.facility-location/facility :kontor.facility/code])
+                (:kontor.facility-location/seq-id loc)]
+     :condition (:kontor.custody.position/condition e)
+     :virtual? (= :virtual (get-in loc [:kontor.facility-location/facility :kontor.facility/type]))}))
+
+(defn- position-map
+  "A position entity as the map lines take."
+  [db p]
+  (dissoc (describe-position db p) :virtual?))
+
 ;; ============================================================================
 ;; Canonical form + content hash (invariant 7)
 ;; ============================================================================
@@ -150,7 +182,17 @@
   "The event as a sorted value, so equal content prints equally."
   [ev]
   (-> (select-keys ev [:id :step :time :actor :read-point :reason :refs :evidence
-                       :units :flags-set :flags-unset :corrects :note :order :carrier :closes])
+                       :units :flags-set :flags-unset :corrects :note :order :carrier :closes
+                       :refers-to :count])
+      (update :count (fn [c]
+                       (some-> c
+                               (update :counted
+                                       (fn [cs]
+                                         (->> cs
+                                              (map (fn [x]
+                                                     [(position-key (assoc x :location (:location c)))
+                                                      (str (qty (:qty x)))]))
+                                              sort vec))))))
       (update :closes #(some-> % sort vec))
       (update :refs #(some-> % sort vec))
       (update :evidence #(some-> % sort vec))
@@ -172,10 +214,24 @@
 ;; Invariants
 ;; ============================================================================
 
-(defn- check-shape! [{:keys [id step time lines]}]
+(def derived-steps
+  "Steps whose lines the writer derives from the book, inside the
+   transaction, instead of taking them from the caller."
+  #{:error-declaration :cycle-counting})
+
+(defn- check-shape! [{:keys [id step time lines corrects count]}]
   (when-not (uuid? id) (refuse ::invalid-event "Event :id must be a UUID" {:id id}))
   (when-not (keyword? step) (refuse ::invalid-event "Event :step must be a keyword" {:step step}))
   (when-not (inst? time) (refuse ::invalid-event "Event :time must be an instant" {:time time}))
+  (when (and (derived-steps step) (seq lines))
+    (refuse ::invalid-event "The writer derives this step's lines; send none" {:step step}))
+  (when (and (= :error-declaration step) (not (uuid? corrects)))
+    (refuse ::invalid-event "An error declaration names the event it corrects (:corrects)" {}))
+  (when (not= (= :cycle-counting step) (some? count))
+    (refuse ::invalid-event "A :cycle-counting event, and only one, carries :count" {:step step}))
+  (doseq [{q :qty :as c} (:counted count)]
+    (when (or (nil? q) (neg? (bigdec q)))
+      (refuse ::invalid-event "Counted quantities are zero or more" {:counted c})))
   (doseq [{:keys [position qty]} lines]
     (when-not (map? position) (refuse ::invalid-event "Line without :position" {:line position}))
     (when (or (nil? qty) (zero? (.signum (bigdec qty))))
@@ -215,15 +271,47 @@
        (reductions +)
        (reduce min 0M)))
 
-(defn- check-non-negative! [db time resolved]
-  (doseq [[k rs] (group-by :key (filter :physical? resolved))
-          :let [delta (reduce + 0M (map :qty rs))]
-          :when (neg? delta)]
-    (let [history (if-let [e (:eid (first rs))] (position-history db e) [])
-          low (min-running-balance (conj history [time delta]))]
-      (when (neg? low)
-        (refuse ::negative-stock "Not enough stock on the position at this or a later time"
-                {:position k :delta delta :lowest-balance low})))))
+(defn- check-non-negative!
+  "`ks` are the keys of the physical positions a transaction takes from;
+   `db` holds the transaction's lines except `pending` (resolved lines not
+   yet in it). Each position must stay at or above zero at every valid
+   time, including times after a backdated line."
+  [db ks pending]
+  (let [by-key (group-by :key pending)]
+    (doseq [k ks
+            :let [e (:db/id (d/entity db [:kontor.custody.position/key k]))
+                  low (min-running-balance (into (if e (position-history db e) [])
+                                                 (map (juxt :time :qty))
+                                                 (by-key k)))]
+            :when (neg? low)]
+      (refuse ::negative-stock "Not enough stock on the position at this or a later time"
+              {:position k :lowest-balance low}))))
+
+(defn closed-period-at
+  "The id of the closed billing period containing instant `t`, if any."
+  [db ^Date t]
+  (d/q '[:find ?id .
+         :in $ ?t
+         :where
+         [?p :kontor.custody.period/closed-at _]
+         [?p :kontor.custody.period/start ?s]
+         [(<= ?s ?t)]
+         [?p :kontor.custody.period/end ?e]
+         [(< ?t ?e)]
+         [?p :kontor.custody.period/id ?id]]
+       db t))
+
+(defn- check-open-period!
+  "Invariant 8: nothing is dated inside a closed billing period — neither the
+   event nor any of its lines (an error declaration's lines are dated at the
+   corrected event's time)."
+  [db time resolved]
+  (doseq [t (distinct (cons time (map :time resolved)))]
+    (when-let [p (closed-period-at db t)]
+      (refuse ::period-closed
+              (str "Billing period " p " is closed; record a compensating event dated now, "
+                   "with :refers-to naming the time it is about")
+              {:period p :time t}))))
 
 (defn- hu-balances
   "{location-eid qty} of everything directly on handling unit `hu-eid`."
@@ -273,76 +361,286 @@
   (d/entity db [:kontor.custody.event/id id]))
 
 ;; ============================================================================
+;; Derived lines: error declarations and counts
+;; ============================================================================
+
+(defn declared-in-error?
+  "The error declaration naming event `e`, if one is recorded."
+  [db e]
+  (d/q '[:find ?d .
+         :in $ ?e
+         :where
+         [?d :kontor.custody.event/corrects ?e]
+         [?d :kontor.custody.event/step :error-declaration]]
+       db e))
+
+(defn- error-declaration-lines
+  "EPCIS error declaration: event `corrects` should never have been
+   recorded. Its lines are reversed AT ITS OWN valid time, so every
+   projection (on-hand, as of any valid time) reads as if it had not
+   happened, while the tx-time axis still shows what the book believed."
+  [db corrects]
+  (let [e (or (existing-event db corrects)
+              (refuse ::unknown-reference "Unknown corrected event" {:corrects corrects}))
+        ee (:db/id e)]
+    (when (= :error-declaration (:kontor.custody.event/step e))
+      (refuse ::not-correctable "An error declaration cannot itself be declared in error" {:corrects corrects}))
+    (when (declared-in-error? db ee)
+      (refuse ::already-corrected "This event is already declared in error" {:corrects corrects}))
+    (when (seq (:kontor.custody.event/closes e))
+      (refuse ::not-correctable
+              "A pick closed allocations; move the goods back and allocate again instead"
+              {:corrects corrects}))
+    (mapv (fn [[p q t]] {:position (position-map db p) :qty (- q) :time t})
+          (d/q '[:find ?p ?q ?t
+                 :in $ ?e
+                 :where
+                 [?l :kontor.custody.line/event ?e]
+                 [?l :kontor.custody.line/position ?p]
+                 [?l :kontor.custody.line/qty ?q]
+                 [?l :kontor.custody.line/time ?t]]
+               db ee))))
+
+(defn- location-balances
+  "{position-eid qty} of every position at location `loc-eid` as of valid time `t`."
+  [db loc-eid t]
+  (into {}
+        (d/q '[:find ?p (sum ?q)
+               :with ?l
+               :in $ ?loc ?cut
+               :where
+               [?p :kontor.custody.position/location ?loc]
+               [?l :kontor.custody.line/position ?p]
+               [?l :kontor.custody.line/time ?t]
+               [(<= ?t ?cut)]
+               [?l :kontor.custody.line/qty ?q]]
+             db loc-eid t)))
+
+(defn- count-lines
+  "A count is of whole bins: every position at `:location` that is not
+   counted is counted as zero. The book's figure is read as of the count's
+   valid time (the freeze is a valid-time convention, as in
+   kontor.inventory.count) inside the transaction, so a move recorded while
+   the count was being keyed in cannot be double-counted. Each variance
+   moves to or from the virtual :loss / :found location.
+   Returns {:lines [...] :figures [{:position :expected :counted}]}."
+  [db time {:keys [location counted]}]
+  (let [loc-e (or (location-eid db location)
+                  (refuse ::unknown-reference "Unknown location" {:location location}))
+        _ (when (virtual-location? db loc-e)
+            (refuse ::invalid-event "Only physical locations are counted" {:location location}))
+        norm (fn [m] (merge {:item nil :lot nil :hu nil :condition :good}
+                            (dissoc m :qty :virtual?) {:location location}))
+        expected (into {}
+                       (keep (fn [[p q]]
+                               (when-not (zero? (.signum ^BigDecimal (bigdec q)))
+                                 (let [m (norm (position-map db p))]
+                                   [(position-key m) {:position m :expected (bigdec q)}]))))
+                       (location-balances db loc-e time))
+        counted* (reduce (fn [m c]
+                           (let [pm (norm c) k (position-key pm)]
+                             (when (contains? m k)
+                               (refuse ::invalid-event "A position is counted twice" {:position k}))
+                             (assoc m k {:position pm :counted (qty (:qty c))})))
+                         {} counted)
+        figures (for [k (distinct (concat (keys expected) (keys counted*)))]
+                  (merge {:expected 0M :counted 0M} (expected k) (counted* k)))]
+    {:figures (vec figures)
+     :lines (vec (mapcat (fn [{:keys [position expected counted]}]
+                           (let [v (- counted expected)
+                                 sink (assoc position :hu nil
+                                             :location (virtual (if (neg? v) :loss :found)))]
+                             (when-not (zero? v)
+                               [{:position position :qty v :time time}
+                                {:position sink :qty (- v) :time time}])))
+                         figures))}))
+
+(defn- check-corrective!
+  "A non-declaration event citing `:corrects` replaces an event that is
+   declared in error (in this transaction or before)."
+  [db {:keys [step corrects]}]
+  (when (and corrects (not= :error-declaration step))
+    (let [e (or (existing-event db corrects)
+                (refuse ::unknown-reference "Unknown corrected event" {:corrects corrects}))]
+      (when-not (declared-in-error? db (:db/id e))
+        (refuse ::not-declared
+                "A corrective event replaces an event declared in error; declare it first (same batch is fine)"
+                {:corrects corrects})))))
+
+;; ============================================================================
 ;; tx-data
 ;; ============================================================================
 
 (defn- unit-eids [db units]
   (mapv #(eid! db [:kontor.custody.unit/id %] "custody unit") units))
 
-(defn event-tx-data
-  "Check `ev` against `db` and return the tx-data that records it, or `[]`
-   when the same event was already recorded. Throws on any invariant."
+(defn- prepare-event
+  "Check `ev` against `db` (every invariant but non-negativity, which is
+   checked on the transaction's end state) and return `{:tx … :resolved …}`, or nil
+   when the same event was already recorded."
   [db ev]
   (check-shape! ev)
   (status/check-flag-changes! ev)
   (let [hash (content-hash ev)]
     (if-let [prior (existing-event db (:id ev))]
-      (if (= hash (:kontor.custody.event/content-hash prior))
-        []
+      (when-not (= hash (:kontor.custody.event/content-hash prior))
         (refuse ::conflicting-replay "Event id already recorded with different content"
                 {:id (:id ev)}))
       (let [{:keys [id step time actor read-point reason refs evidence units
-                    flags-set flags-unset corrects note lines]} ev
-            resolved (mapv (fn [{:keys [position] :as l}]
-                             (assoc (resolve-position db position) :qty (qty (:qty l))))
-                           lines)]
+                    flags-set flags-unset corrects note refers-to]} ev
+            {:keys [figures] derived :lines} (case step
+                                               :error-declaration {:lines (error-declaration-lines db corrects)}
+                                               :cycle-counting (count-lines db time (:count ev))
+                                               nil)
+            lines (or derived (:lines ev))
+            resolve (fn [{:keys [position] :as l}]
+                      (assoc (resolve-position db position)
+                             :qty (qty (:qty l))
+                             ;; only derived lines carry their own time
+                             :time (or (when derived (:time l)) time)))
+            resolved (mapv resolve lines)
+            figures (mapv #(assoc % :resolved (resolve-position db (:position %))) figures)]
+        (check-corrective! db ev)
+        (check-open-period! db time resolved)
         (check-conservation! step resolved)
-        (check-non-negative! db time resolved)
         (check-hu-coherence! db resolved)
         (status/check-segregation! db time resolved)
         (let [out (location-eid db (virtual :outside-out))]
           (status/check-release-gate! db time resolved out)
           (check-carrier! db ev resolved out))
         (check-closes! db (:closes ev))
-        (let [ev-id "event"
-              positions (vals (into {} (map (juxt :key :tx)) resolved))]
-          (-> (vec positions)
-              (conj (cond-> {:db/id ev-id
-                             :kontor.custody.event/id id
-                             :kontor.custody.event/step step
-                             :kontor.custody.event/time time
-                             :kontor.custody.event/content-hash hash}
-                      actor (assoc :kontor.custody.event/actor-uid actor)
-                      read-point (assoc :kontor.custody.event/read-point read-point)
-                      reason (assoc :kontor.custody.event/reason reason)
-                      (seq refs) (assoc :kontor.custody.event/refs (set refs))
-                      (seq evidence) (assoc :kontor.custody.event/evidence (set evidence))
-                      (seq units) (assoc :kontor.custody.event/units (unit-eids db units))
-                      (seq flags-set) (assoc :kontor.custody.event/flags-set (set flags-set))
-                      (seq flags-unset) (assoc :kontor.custody.event/flags-unset (set flags-unset))
-                      corrects (assoc :kontor.custody.event/corrects
-                                      (eid! db [:kontor.custody.event/id corrects] "corrected event"))
-                      note (assoc :kontor.custody.event/note note)
-                      (:order ev) (assoc :kontor.custody.event/order
-                                         (eid! db [:kontor.custody.order/id (:order ev)] "order"))
-                      (:carrier ev) (assoc :kontor.custody.event/carrier (:carrier ev))))
-              (into (map (fn [a] {:kontor.custody.allocation/id a
-                                  :kontor.custody.allocation/closed-by ev-id})
-                         (:closes ev)))
-              (into (map (fn [{:keys [key qty]}]
-                           {:kontor.custody.line/event ev-id
-                            :kontor.custody.line/position (str "pos/" key)
-                            :kontor.custody.line/qty qty
-                            :kontor.custody.line/time time})
-                         resolved))))))))
+        (let [ev-id (str "event/" id)
+              positions (vals (into {} (map (juxt :key :tx))
+                                    (concat resolved (map :resolved figures))))]
+          {:resolved resolved
+           :tx (-> (vec positions)
+                   (conj (cond-> {:db/id ev-id
+                                  :kontor.custody.event/id id
+                                  :kontor.custody.event/step step
+                                  :kontor.custody.event/time time
+                                  :kontor.custody.event/content-hash hash}
+                           actor (assoc :kontor.custody.event/actor-uid actor)
+                           read-point (assoc :kontor.custody.event/read-point read-point)
+                           reason (assoc :kontor.custody.event/reason reason)
+                           (seq refs) (assoc :kontor.custody.event/refs (set refs))
+                           (seq evidence) (assoc :kontor.custody.event/evidence (set evidence))
+                           (seq units) (assoc :kontor.custody.event/units (unit-eids db units))
+                           (seq flags-set) (assoc :kontor.custody.event/flags-set (set flags-set))
+                           (seq flags-unset) (assoc :kontor.custody.event/flags-unset (set flags-unset))
+                           corrects (assoc :kontor.custody.event/corrects
+                                           (eid! db [:kontor.custody.event/id corrects] "corrected event"))
+                           refers-to (assoc :kontor.custody.event/refers-to refers-to)
+                           note (assoc :kontor.custody.event/note note)
+                           (:order ev) (assoc :kontor.custody.event/order
+                                              (eid! db [:kontor.custody.order/id (:order ev)] "order"))
+                           (:carrier ev) (assoc :kontor.custody.event/carrier (:carrier ev))))
+                   (into (map (fn [a] {:kontor.custody.allocation/id a
+                                       :kontor.custody.allocation/closed-by ev-id})
+                              (:closes ev)))
+                   (into (map (fn [{:keys [key qty time]}]
+                                {:kontor.custody.line/event ev-id
+                                 :kontor.custody.line/position (str "pos/" key)
+                                 :kontor.custody.line/qty qty
+                                 :kontor.custody.line/time time})
+                              resolved))
+                   (into (map (fn [{:keys [expected counted] {:keys [key]} :resolved}]
+                                {:kontor.custody.count/event ev-id
+                                 :kontor.custody.count/position (str "pos/" key)
+                                 :kontor.custody.count/expected expected
+                                 :kontor.custody.count/counted counted})
+                              figures)))})))))
+
+(defn- taken-from
+  "Keys of the physical positions that `resolved` lines take from."
+  [resolved]
+  (into #{} (comp (filter #(and (:physical? %) (neg? (:qty %)))) (map :key)) resolved))
+
+(defn events-tx-data
+  "Check `evs`, in order, against `db` and return the tx-data that records
+   them as ONE transaction, or `[]` when all were already recorded. Each
+   event is checked against the book as the events before it left it, so
+   an error declaration and its corrective event can travel together;
+   non-negativity is checked on the end state. Throws on any invariant.
+   This is the eager check; the transaction repeats it (`record-events!`)."
+  [db evs]
+  (let [[db' tx resolved]
+        (reduce (fn [[db' tx resolved] ev]
+                  (if-let [{t :tx r :resolved} (prepare-event db' ev)]
+                    [(d/db-with db' t) (into tx t) (into resolved r)]
+                    [db' tx resolved]))
+                [db [] []] evs)]
+    (check-non-negative! db' (taken-from resolved) [])
+    tx))
+
+(defn event-tx-data
+  "`events-tx-data` of one event."
+  [db ev]
+  (events-tx-data db [ev]))
+
+(defn- taken-by-events
+  "Keys of the physical positions the recorded events `ids` take from."
+  [db ids]
+  (if (empty? ids)
+    #{}
+    (set (d/q '[:find [?k ...]
+                :in $ [?id ...]
+                :where
+                [?e :kontor.custody.event/id ?id]
+                [?l :kontor.custody.line/event ?e]
+                [?l :kontor.custody.line/qty ?q]
+                [(< ?q 0M)]
+                [?l :kontor.custody.line/position ?p]
+                [?p :kontor.custody.position/location ?loc]
+                [?loc :kontor.facility-location/facility ?f]
+                [?f :kontor.facility/type ?ft]
+                [(not= ?ft :virtual)]
+                [?p :kontor.custody.position/key ?k]]
+              db ids))))
 
 (defn apply-event
-  "Transactor function: the authoritative check, against the db the
-   transaction applies to, composed with the kernel gate's validators
-   (actor resolution, period locks)."
-  [db ev]
-  (let [tx (event-tx-data db ev)]
-    (if (seq tx) (validation/validate-and-apply db tx) [])))
+  "Transactor function, one call per event: the authoritative check
+   against the db the transaction has built so far (datahike hands each
+   `:db.fn/call` the db with the earlier calls' datoms), composed with the
+   kernel gate's validators (actor resolution, period locks).
+
+   The batch's LAST call gets `earlier`, the ids of the batch's other
+   events, and checks non-negativity on the end state: their lines are in
+   `db`, its own are still pending. (A separate final call would do, but
+   each `:db.fn/call` costs datahike ~25 ms.)"
+  ([db ev] (apply-event db ev []))
+  ([db ev earlier]
+   (let [{:keys [tx resolved]} (prepare-event db ev)]
+     (when earlier
+       (check-non-negative! db (into (taken-by-events db earlier) (taken-from resolved)) resolved))
+     (if (seq tx) (validation/validate-and-apply db tx) []))))
+
+(defn- normalize [ev] (update ev :lines vec))
+
+(defn transaction
+  "The tx-data `record-events!` transacts for `evs`: one checking call per
+   event; the last also checks non-negativity on the end state."
+  [evs]
+  (let [evs (mapv normalize evs)]
+    (conj (mapv (fn [ev] [:db.fn/call apply-event ev nil]) (butlast evs))
+          [:db.fn/call apply-event (peek evs) (mapv :id (butlast evs))])))
+
+(defn record-events!
+  "Record several custody events in one transaction: all or none. Returns
+   `{:status :recorded|:duplicate :event-ids [...] :tx-report r}`
+   (`:duplicate` when every event was already recorded). Refusals as for
+   `record-event!`."
+  [conn evs]
+  (let [evs (mapv normalize evs)
+        eager (events-tx-data (d/db conn) evs)]
+    (if (empty? eager)
+      {:status :duplicate :event-ids (mapv :id evs)}
+      (let [report (d/transact conn (transaction evs))
+            ;; A replay that lost the race to its twin applies [] in the
+            ;; transactor, leaving only the transaction's own instant datom.
+            recorded? (> (count (:tx-data report)) 1)]
+        {:status (if recorded? :recorded :duplicate)
+         :event-ids (mapv :id evs)
+         :tx-report report}))))
 
 (defn record-event!
   "Record one custody event. Returns
@@ -351,36 +649,15 @@
    a refusal found only inside the transaction (a race) carries the type in
    its message."
   [conn ev]
-  (let [ev (update ev :lines vec)
-        eager (event-tx-data (d/db conn) ev)]
-    (if (empty? eager)
-      {:status :duplicate :event-id (:id ev)}
-      (let [report (d/transact conn [[:db.fn/call apply-event ev]])
-            ;; A replay that lost the race to its twin applies [] in the
-            ;; transactor, leaving only the transaction's own instant datom.
-            recorded? (> (count (:tx-data report)) 1)]
-        {:status (if recorded? :recorded :duplicate)
-         :event-id (:id ev)
-         :tx-report report}))))
+  (-> (record-events! conn [ev])
+      (dissoc :event-ids)
+      (assoc :event-id (:id ev))))
 
 (defn new-event-id [] (UUID/randomUUID))
 
 ;; ============================================================================
 ;; Projection: on-hand
 ;; ============================================================================
-
-(defn- describe-position [db p]
-  (let [e (d/entity db p)
-        loc (:kontor.custody.position/location e)]
-    {:depositor (get-in e [:kontor.custody.position/depositor :kontor.partner/external-id])
-     :unit (get-in e [:kontor.custody.position/unit :kontor.custody.unit/id])
-     :item (get-in e [:kontor.custody.position/item :kontor.custody.item/sku])
-     :lot (:kontor.custody.position/lot e)
-     :hu (get-in e [:kontor.custody.position/hu :kontor.custody.hu/id])
-     :location [(get-in loc [:kontor.facility-location/facility :kontor.facility/code])
-                (:kontor.facility-location/seq-id loc)]
-     :condition (:kontor.custody.position/condition e)
-     :virtual? (= :virtual (get-in loc [:kontor.facility-location/facility :kontor.facility/type]))}))
 
 (def ^:private forever (Date. Long/MAX_VALUE))
 

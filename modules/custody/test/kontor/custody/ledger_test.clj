@@ -167,9 +167,9 @@
         (is (seq (ledger/event-tx-data db a)))
         (is (seq (ledger/event-tx-data db b)))
         ;; …but only one may land.
-        (d/transact conn [[:db.fn/call ledger/apply-event a]])
+        (d/transact conn (ledger/transaction [a]))
         (is (thrown-with-msg? Exception #"negative-stock"
-                              (d/transact conn [[:db.fn/call ledger/apply-event b]])))
+                              (d/transact conn (ledger/transaction [b]))))
         (is (= 0M (qty-at (d/db conn) "HB-1" dock)))))))
 
 (deftest tx-time-axis

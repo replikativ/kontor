@@ -55,7 +55,11 @@
               :where
               [?e :kontor.custody.event/units ?u]
               [?e :kontor.custody.event/time ?t]
-              [(<= ?t ?cut)]]
+              [(<= ?t ?cut)]
+              ;; an event declared in error never happened
+              (not-join [?e]
+                [?d :kontor.custody.event/corrects ?e]
+                [?d :kontor.custody.event/step :error-declaration])]
             db unit-eid t)
        (sort-by (fn [[e t]] [(.getTime ^Date t) e]))
        (map (fn [[e t]]

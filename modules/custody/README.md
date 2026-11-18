@@ -56,9 +56,35 @@ move to or from **virtual locations** (`outside-in`, `outside-out`, `loss`,
 | `::status/release-without-evidence` | `:released` set other than by a `:release-evidence` event citing a gateway message (`rns:…`, `release-notice:…`) |
 | `::ledger/wrong-carrier` | goods leaving against an order with a carrier other than the order's |
 | `::ledger/allocation-closed` | picking or voiding an allocation twice |
+| `::ledger/period-closed` | the event, or one of its lines, is dated inside a closed billing period |
+| `::ledger/already-corrected` | declaring an event in error a second time |
+| `::ledger/not-correctable` | declaring an error declaration, or a pick that closed allocations, in error |
+| `::ledger/not-declared` | a corrective event (`:corrects`) for an event that is not declared in error |
+| `::ledger/invalid-event` | malformed: no UUID, lines sent for a step whose lines the writer derives, a negative count |
 
 The checks run eagerly and again inside the transaction, which is the one
-that counts when two scanners race.
+that counts when two scanners race. `record-events!` records several
+events in one transaction, each checked against the book as the events
+before it left it; non-negativity is checked on the end state.
+
+## Corrections, counts, closed periods
+
+Nothing is edited.
+
+- **Error declaration** (EPCIS): `declare-error!` names a wrong event. The
+  writer reverses its lines at the wrong event's own valid time, so stock
+  reads as if it never happened at every valid time, while `:as-of-tx`
+  still shows what the book believed. Corrective events (the right scan)
+  travel in the same transaction and cite it. A status event declared in
+  error stops counting too (a wrong in-bond flag no longer blocks).
+- **Count**: `count!` counts a whole bin as of `:time` (the freeze is a
+  valid-time convention, as in `kontor.inventory.count`). The writer reads
+  the book as of that time inside the transaction, records expected vs
+  counted per position, and books each variance to `:loss` or `:found`.
+  An uncounted position counts as zero. `count-sheet` is the blind list.
+- **Closed period**: `close-period!` makes a billing period final. A late
+  fact is an `adjust!` dated now, with `:refers-to` the time it is about;
+  the closed period's figures do not change.
 
 ## Reading
 
@@ -78,6 +104,10 @@ applies whichever surface calls it (screen, scanner, agent, API).
 - Inbound: `receive!` (good/damaged per tally session), `receipt-status` (declared vs received, over/short)
 - Moves: `move!`, `pack!`, `move-hu!` (the whole pallet, nested units included), `hu-contents`
 - Outbound: `create-order!` (names the carrier), `allocate!` (oldest first, decided in the transactor), `available`, `pick!`, `depart!`
+- Corrections: `declare-error!` (with `:corrective` events built by `receive-event`, `move-event`), `adjust!` (to `:loss` / from `:found`, with a reason)
+- Counts: `count-sheet`, `count!`, `count-figures`
+- Ownership: `transfer-ownership!` (with a reason)
+- Periods: `define-period!`, `close-period!`
 - `unit-card`: every event on a custody unit in order, its flags and stock. The custody record an audit asks for, and the client's tracking view.
 
 `scenario_test.clj` runs a consolidated container through a sufferance
@@ -88,6 +118,7 @@ carrier, and an exam hold.
 ## Status
 
 Done: schema, single writer, on-hand, status flags and the release gate,
-segregation, handling units, allocations, orders, the unit card. Next:
-error declarations and closed billing periods, counts, billing capture
-(activities → rated charges → draft invoice), clocks and exports.
+segregation, handling units, allocations, orders, the unit card, error
+declarations, counts, closed billing periods, ownership transfer. Next:
+billing capture (activities → rated charges → draft invoice), clocks and
+exports.

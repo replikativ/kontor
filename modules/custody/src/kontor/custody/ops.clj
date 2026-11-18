@@ -89,21 +89,25 @@
 ;; Inbound
 ;; ============================================================================
 
+(defn receive-event
+  "The event `receive!` records, unrecorded (e.g. as a corrective event)."
+  [db {:keys [unit to good damaged hu] :as opts}]
+  (let [dep (depositor-of db unit)
+        p (fn [cond] (cond-> {:depositor dep :unit unit :location to :condition cond}
+                       hu (assoc :hu hu)))
+        good (or good 0) damaged (or damaged 0)]
+    (assoc (base :receiving opts)
+           :lines (cond-> [{:position {:depositor dep :unit unit :location (ledger/virtual :outside-in)}
+                            :qty (- (+ good damaged))}]
+                    (pos? good) (conj {:position (p :good) :qty good})
+                    (pos? damaged) (conj {:position (p :damaged) :qty damaged})))))
+
 (defn receive!
   "One tally session for a unit at a location: `:good` and `:damaged`
    pieces, optionally onto a handling unit. Sessions add up; nothing is
    edited. Photos go in `:evidence`."
-  [conn {:keys [unit to good damaged hu] :as opts}]
-  (let [dep (depositor-of (d/db conn) unit)
-        p (fn [cond] (cond-> {:depositor dep :unit unit :location to :condition cond}
-                       hu (assoc :hu hu)))
-        good (or good 0) damaged (or damaged 0)]
-    (ledger/record-event!
-     conn (assoc (base :receiving opts)
-                 :lines (cond-> [{:position {:depositor dep :unit unit :location (ledger/virtual :outside-in)}
-                                  :qty (- (+ good damaged))}]
-                          (pos? good) (conj {:position (p :good) :qty good})
-                          (pos? damaged) (conj {:position (p :damaged) :qty damaged}))))))
+  [conn opts]
+  (ledger/record-event! conn (receive-event (d/db conn) opts)))
 
 (defn receipt-status
   "Tally vs the documents: declared, received (good/damaged), over, short."
@@ -127,15 +131,20 @@
 ;; Moves and handling units
 ;; ============================================================================
 
-(defn move!
-  "Move `qty` of a unit between locations (putaway, replenishment)."
-  [conn {:keys [unit from to qty condition hu] :as opts}]
-  (let [dep (depositor-of (d/db conn) unit)
+(defn move-event
+  "The event `move!` records, unrecorded."
+  [db {:keys [unit from to qty condition hu] :as opts}]
+  (let [dep (depositor-of db unit)
         p (fn [loc] (cond-> {:depositor dep :unit unit :location loc :condition (or condition :good)}
                       hu (assoc :hu hu)))]
-    (ledger/record-event! conn (assoc (base :storing opts)
-                                      :lines [{:position (p from) :qty (- qty)}
-                                              {:position (p to) :qty qty}]))))
+    (assoc (base :storing opts)
+           :lines [{:position (p from) :qty (- qty)}
+                   {:position (p to) :qty qty}])))
+
+(defn move!
+  "Move `qty` of a unit between locations (putaway, replenishment)."
+  [conn opts]
+  (ledger/record-event! conn (move-event (d/db conn) opts)))
 
 (defn pack!
   "Put `qty` of a unit onto handling unit `hu`, at the location where it is."
@@ -316,6 +325,105 @@
                           :qty qty}]))))
 
 ;; ============================================================================
+;; Ownership, corrections, counts, closed periods
+;; ============================================================================
+
+(defn transfer-ownership!
+  "`qty` of `unit` changes depositor where it stands (947 AG; EPCIS
+   ownership change). Both depositors are recorded on the lines; nothing
+   moves."
+  [conn {:keys [unit at qty to-depositor condition] :as opts}]
+  (when-not (:reason opts)
+    (throw (ex-info "An ownership transfer needs a :reason" {:type ::reason-required})))
+  (let [dep (depositor-of (d/db conn) unit)
+        p {:unit unit :location at :condition (or condition :good)}]
+    (ledger/record-event! conn (assoc (base :transfer-ownership opts)
+                                      :lines [{:position (assoc p :depositor dep) :qty (- qty)}
+                                              {:position (assoc p :depositor to-depositor) :qty qty}]))))
+
+(defn declare-error!
+  "Declare event `event-id` recorded in error (a wrong scan, the wrong
+   house bill). Its lines are reversed at its own time. Corrective events
+   (ordinary event maps, e.g. the right scan) go in `:corrective`; they are
+   recorded in the same transaction and cite the erroneous event."
+  [conn event-id {:keys [corrective] :as opts}]
+  (let [decl (assoc (base :error-declaration (merge {:reason :incorrect-data} opts))
+                    :corrects event-id :lines [])]
+    (ledger/record-events! conn (into [decl] (map #(assoc % :corrects event-id)) corrective))))
+
+(defn adjust!
+  "A compensating adjustment, dated now: `qty` of a unit at `at` to `:loss`
+   (negative) or from `:found` (positive). Use it for a fact about a closed
+   period (with `:refers-to` the time it is about), or for damage and
+   shrinkage found outside a count."
+  [conn {:keys [unit at qty condition hu] :as opts}]
+  (when-not (:reason opts)
+    (throw (ex-info "An adjustment needs a :reason" {:type ::reason-required})))
+  (let [dep (depositor-of (d/db conn) unit)
+        p (cond-> {:depositor dep :unit unit :location at :condition (or condition :good)}
+            hu (assoc :hu hu))
+        sink (assoc p :hu nil :location (ledger/virtual (if (neg? qty) :loss :found)))]
+    (ledger/record-event! conn (assoc (base :adjusting opts)
+                                      :refers-to (:refers-to opts)
+                                      :lines [{:position p :qty qty}
+                                              {:position sink :qty (- qty)}]))))
+
+(defn count-sheet
+  "What a counter is asked to count at a bin: the units and handling units
+   the book has there, without quantities (a blind count)."
+  [db location]
+  (->> (ledger/on-hand db {:where {:location location}
+                           :group-by [:depositor :unit :item :lot :hu :condition]})
+       keys
+       (sort-by (juxt :unit :hu :condition))
+       vec))
+
+(defn count!
+  "A count of the whole bin `at`, as of `:time`: `counted` is a seq of
+   `{:unit … :qty … [:hu :condition :item :lot]}`. Anything the book has
+   there that is not listed is counted as zero. The writer reads the book's
+   figure as of `:time` inside the transaction and books each variance to
+   :loss or :found. Recount-safe: retrying with the same `:id` is a no-op."
+  [conn {:keys [at counted] :as opts}]
+  (let [db (d/db conn)]
+    (ledger/record-event!
+     conn (assoc (base :cycle-counting (merge {:reason :physical-count} opts))
+                 :lines []
+                 :count {:location at
+                         :counted (mapv #(merge {:depositor (depositor-of db (:unit %))} %) counted)}))))
+
+(defn count-figures
+  "Expected vs counted per position for the counting event `event-id`."
+  [db event-id]
+  (->> (d/q '[:find ?k ?exp ?cnt
+              :in $ ?id
+              :where
+              [?e :kontor.custody.event/id ?id]
+              [?c :kontor.custody.count/event ?e]
+              [?c :kontor.custody.count/position ?p]
+              [?p :kontor.custody.position/key ?k]
+              [?c :kontor.custody.count/expected ?exp]
+              [?c :kontor.custody.count/counted ?cnt]]
+            db event-id)
+       (map (fn [[k e c]] {:position k :expected e :counted c :variance (- c e)}))
+       (sort-by :position)
+       vec))
+
+(defn define-period!
+  "A billing period `[start, end)`, open."
+  [conn {:keys [id start end]}]
+  (d/transact conn [{:kontor.custody.period/id id
+                     :kontor.custody.period/start start
+                     :kontor.custody.period/end end}]))
+
+(defn close-period!
+  "Close a billing period: from now on nothing may be dated inside it
+   (invariant 8). Closing is what makes the period's invoice final."
+  [conn id]
+  (d/transact conn [{:kontor.custody.period/id id
+                     :kontor.custody.period/closed-at (now)}]))
+
+;; ============================================================================
 ;; The unit card: the audit printout and the client's tracking view
 ;; ============================================================================
 
@@ -340,11 +448,16 @@
      :flags (:flags (status/effective db ue (Date.)))
      :on-hand (ledger/on-hand db {:group-by [:location :condition] :where {:unit unit}})
      :events (mapv (fn [e]
-                     (cond-> {:time (:kontor.custody.event/time e)
+                     (cond-> {:id (:kontor.custody.event/id e)
+                              :time (:kontor.custody.event/time e)
                               :step (:kontor.custody.event/step e)}
                        (:kontor.custody.event/refs e) (assoc :refs (set (:kontor.custody.event/refs e)))
                        (:kontor.custody.event/flags-set e) (assoc :set (set (:kontor.custody.event/flags-set e)))
                        (:kontor.custody.event/flags-unset e) (assoc :unset (set (:kontor.custody.event/flags-unset e)))
                        (:kontor.custody.event/carrier e) (assoc :carrier (:kontor.custody.event/carrier e))
+                       (:kontor.custody.event/reason e) (assoc :reason (:kontor.custody.event/reason e))
+                       (:kontor.custody.event/corrects e)
+                       (assoc :corrects (get-in e [:kontor.custody.event/corrects :kontor.custody.event/id]))
+                       (ledger/declared-in-error? db (:db/id e)) (assoc :declared-in-error? true)
                        (:kontor.custody.event/evidence e) (assoc :evidence (set (:kontor.custody.event/evidence e)))))
                    events)}))

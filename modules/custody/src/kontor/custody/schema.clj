@@ -193,7 +193,9 @@
    {:db/ident       :kontor.custody.event/corrects
     :db/valueType   :db.type/ref
     :db/cardinality :db.cardinality/one
-    :db/doc         "The earlier event this one declares in error."}
+    :db/doc         "On an :error-declaration, the earlier event it declares in
+                     error (its lines are reversed at that event's own time).
+                     On any other event, the erroneous event it replaces."}
    {:db/ident       :kontor.custody.event/note
     :db/valueType   :db.type/string
     :db/cardinality :db.cardinality/one}
@@ -284,8 +286,49 @@
                      #{:in-bond :exam :hold :hazmat :temperature}. A bin with no
                      zone kinds is domestic."}])
 
+(def ^:private correction-attrs
+  [{:db/ident       :kontor.custody.event/refers-to
+    :db/valueType   :db.type/instant
+    :db/cardinality :db.cardinality/one
+    :db/doc         "A late fact about a closed period: the event is dated now
+                     (closed periods take no new lines) and names the time it
+                     is about."}
+   {:db/ident       :kontor.custody.count/event
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The counting event this counted figure belongs to."}
+   {:db/ident       :kontor.custody.count/position
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.count/expected
+    :db/valueType   :db.type/bigdec
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The book's figure as of the count's time, read inside the
+                     transaction that recorded the count."}
+   {:db/ident       :kontor.custody.count/counted
+    :db/valueType   :db.type/bigdec
+    :db/cardinality :db.cardinality/one}
+
+   {:db/ident       :kontor.custody.period/id
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique      :db.unique/identity
+    :db/doc         "A billing period, e.g. \"2026-10\". Closed once invoiced:
+                     no event or line may then be dated inside it (invariant 8)."}
+   {:db/ident       :kontor.custody.period/start
+    :db/valueType   :db.type/instant
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.period/end
+    :db/valueType   :db.type/instant
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Exclusive."}
+   {:db/ident       :kontor.custody.period/closed-at
+    :db/valueType   :db.type/instant
+    :db/cardinality :db.cardinality/one}])
+
 (def schema
-  (vec (concat unit-attrs hu-attrs item-attrs position-attrs event-attrs line-attrs zone-attrs order-attrs)))
+  (vec (concat unit-attrs hu-attrs item-attrs position-attrs event-attrs line-attrs zone-attrs
+               order-attrs correction-attrs)))
 
 (defn install!
   "Install the custody schema (and kontor.inventory's, for facilities and
