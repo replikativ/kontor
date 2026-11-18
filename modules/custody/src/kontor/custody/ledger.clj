@@ -29,6 +29,7 @@
       :condition :good}            ; default :good"
   (:require [clojure.string :as str]
             [datahike.api :as d]
+            [kontor.custody.status :as status]
             [kontor.validation :as validation])
   (:import [java.math BigDecimal]
            [java.security MessageDigest]
@@ -123,6 +124,9 @@
     {:key k
      :eid (:db/id (d/entity db [:kontor.custody.position/key k]))
      :physical? (not (virtual-location? db loc-e))
+     :location-eid loc-e
+     :unit-eid unit-e
+     :hu-eid hu-e
      :group [dep unit-e item-e lot]
      :tx (cond-> {:db/id (str "pos/" k)
                   :kontor.custody.position/key k
@@ -146,15 +150,16 @@
   "The event as a sorted value, so equal content prints equally."
   [ev]
   (-> (select-keys ev [:id :step :time :actor :read-point :reason :refs :evidence
-                       :units :flags-set :flags-unset :corrects :note])
+                       :units :flags-set :flags-unset :corrects :note :order :carrier :closes])
+      (update :closes #(some-> % sort vec))
       (update :refs #(some-> % sort vec))
       (update :evidence #(some-> % sort vec))
       (update :units #(some-> % sort vec))
       (update :flags-set #(some-> % sort vec))
       (update :flags-unset #(some-> % sort vec))
       (assoc :lines (->> (:lines ev)
-                         (map (fn [{:keys [position qty] :as l}]
-                                [(position-key position) (str (kontor.custody.ledger/qty qty))]))
+                         (map (fn [line]
+                                [(position-key (:position line)) (str (qty (:qty line)))]))
                          sort vec))
       (->> (into (sorted-map)))))
 
@@ -220,6 +225,50 @@
         (refuse ::negative-stock "Not enough stock on the position at this or a later time"
                 {:position k :delta delta :lowest-balance low})))))
 
+(defn- hu-balances
+  "{location-eid qty} of everything directly on handling unit `hu-eid`."
+  [db hu-eid]
+  (->> (d/q '[:find ?loc ?q ?l
+              :in $ ?hu
+              :where
+              [?p :kontor.custody.position/hu ?hu]
+              [?p :kontor.custody.position/location ?loc]
+              [?l :kontor.custody.line/position ?p]
+              [?l :kontor.custody.line/qty ?q]]
+            db hu-eid)
+       (reduce (fn [m [loc q _]] (update m loc (fnil + 0M) q)) {})))
+
+(defn- check-hu-coherence!
+  "A handling unit is in one place: after the event, everything on it is at
+   one physical location (ADR-173 §6 of the invariants)."
+  [db resolved]
+  (doseq [[hu rs] (group-by :hu-eid (filter #(and (:hu-eid %) (:physical? %)) resolved))]
+    (let [after (reduce (fn [m {:keys [location-eid qty]}] (update m location-eid (fnil + 0M) qty))
+                        (hu-balances db hu) rs)
+          places (keys (into {} (filter (comp pos? val)) after))]
+      (when (> (count places) 1)
+        (refuse ::hu-split "A handling unit cannot be in two places; move all of it or unpack first"
+                {:hu (:kontor.custody.hu/id (d/entity db hu)) :locations (count places)})))))
+
+(defn- check-carrier!
+  "Goods leaving against an order go only to the order's carrier."
+  [db {:keys [order carrier]} resolved outside-out-eid]
+  (when-let [expected (some-> order (#(d/entity db [:kontor.custody.order/id %]))
+                              :kontor.custody.order/carrier)]
+    (when (and (some #(and (= outside-out-eid (:location-eid %)) (pos? (:qty %))) resolved)
+               (not= expected carrier))
+      (refuse ::wrong-carrier "The collecting carrier is not the one named on the order"
+              {:order order :expected expected :carrier carrier}))))
+
+(defn- check-closes!
+  "Only open allocations can be closed, each once."
+  [db closes]
+  (doseq [a closes]
+    (let [e (d/entity db [:kontor.custody.allocation/id a])]
+      (when-not e (refuse ::unknown-reference "Unknown allocation" {:allocation a}))
+      (when (:kontor.custody.allocation/closed-by e)
+        (refuse ::allocation-closed "Allocation already picked or voided" {:allocation a})))))
+
 (defn- existing-event [db id]
   (d/entity db [:kontor.custody.event/id id]))
 
@@ -235,6 +284,7 @@
    when the same event was already recorded. Throws on any invariant."
   [db ev]
   (check-shape! ev)
+  (status/check-flag-changes! ev)
   (let [hash (content-hash ev)]
     (if-let [prior (existing-event db (:id ev))]
       (if (= hash (:kontor.custody.event/content-hash prior))
@@ -248,6 +298,12 @@
                            lines)]
         (check-conservation! step resolved)
         (check-non-negative! db time resolved)
+        (check-hu-coherence! db resolved)
+        (status/check-segregation! db time resolved)
+        (let [out (location-eid db (virtual :outside-out))]
+          (status/check-release-gate! db time resolved out)
+          (check-carrier! db ev resolved out))
+        (check-closes! db (:closes ev))
         (let [ev-id "event"
               positions (vals (into {} (map (juxt :key :tx)) resolved))]
           (-> (vec positions)
@@ -266,7 +322,13 @@
                       (seq flags-unset) (assoc :kontor.custody.event/flags-unset (set flags-unset))
                       corrects (assoc :kontor.custody.event/corrects
                                       (eid! db [:kontor.custody.event/id corrects] "corrected event"))
-                      note (assoc :kontor.custody.event/note note)))
+                      note (assoc :kontor.custody.event/note note)
+                      (:order ev) (assoc :kontor.custody.event/order
+                                         (eid! db [:kontor.custody.order/id (:order ev)] "order"))
+                      (:carrier ev) (assoc :kontor.custody.event/carrier (:carrier ev))))
+              (into (map (fn [a] {:kontor.custody.allocation/id a
+                                  :kontor.custody.allocation/closed-by ev-id})
+                         (:closes ev)))
               (into (map (fn [{:keys [key qty]}]
                            {:kontor.custody.line/event ev-id
                             :kontor.custody.line/position (str "pos/" key)

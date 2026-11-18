@@ -6,7 +6,7 @@
    projection on both time axes, and the partial-release case that a
    warehouse runs every day: 30 cartons in, 20 released, 10 kept."
   (:require [clojure.test :refer [deftest is testing]]
-            [clojure.test.check.clojure-test :refer [defspec]]
+            [clojure.test.check :as tc]
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]
             [datahike.api :as d]
@@ -202,7 +202,7 @@
       :move    (move :storing t unit n bin other)
       :ship    (move :departing t unit n bin (ledger/virtual :outside-out)))))
 
-(defspec random-streams-keep-the-books 25
+(def ^:private books-kept
   (prop/for-all [ops (gen/vector gen-op 1 30)]
     (let [conn (bootstrap)]
       (doseq [[i op] (map-indexed vector ops)]
@@ -216,3 +216,7 @@
          (every? zero? (vals (reduce (fn [m [{:keys [unit]} q]] (update m unit (fnil + 0M) q)) {} all)))
          ;; non-negativity on physical locations
          (every? (complement neg?) (vals physical)))))))
+
+(deftest random-streams-keep-the-books
+  (let [result (tc/quick-check 25 books-kept)]
+    (is (:pass? result) (pr-str (select-keys result [:seed :shrunk])))))

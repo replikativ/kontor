@@ -220,8 +220,72 @@
     :db/doc         "The event's valid time, copied onto the line so that a
                      position's history is one index walk."}])
 
+(def ^:private order-attrs
+  [{:db/ident       :kontor.custody.order/id
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique      :db.unique/identity
+    :db/doc         "A release order (the X12 940 side): the depositor asks us to
+                     let goods go to a named carrier."}
+   {:db/ident       :kontor.custody.order/depositor
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.order/unit
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.order/item
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.order/qty
+    :db/valueType   :db.type/bigdec
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.order/carrier
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Who may collect. Fictitious pickups are about a quarter of
+                     cargo-theft incidents, so departure must name this carrier."}
+
+   {:db/ident       :kontor.custody.allocation/id
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique      :db.unique/identity}
+   {:db/ident       :kontor.custody.allocation/order
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.allocation/position
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.allocation/qty
+    :db/valueType   :db.type/bigdec
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.allocation/closed-by
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The event that picked (or voided) it. Open allocations
+                     reduce available-to-promise."}
+
+   {:db/ident       :kontor.custody.event/order
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.event/carrier
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The carrier that collected, as checked at the gate."}
+   {:db/ident       :kontor.custody.event/closes
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/many
+    :db/doc         "Allocations this event picks or voids."}])
+
+(def ^:private zone-attrs
+  [{:db/ident       :kontor.custody.zone/kinds
+    :db/valueType   :db.type/keyword
+    :db/cardinality :db.cardinality/many
+    :db/doc         "On a :kontor.facility-location: what the bin may hold —
+                     #{:in-bond :exam :hold :hazmat :temperature}. A bin with no
+                     zone kinds is domestic."}])
+
 (def schema
-  (vec (concat unit-attrs hu-attrs item-attrs position-attrs event-attrs line-attrs)))
+  (vec (concat unit-attrs hu-attrs item-attrs position-attrs event-attrs line-attrs zone-attrs order-attrs)))
 
 (defn install!
   "Install the custody schema (and kontor.inventory's, for facilities and

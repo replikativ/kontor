@@ -49,7 +49,13 @@ move to or from **virtual locations** (`outside-in`, `outside-out`, `loss`,
 | `::ledger/unbalanced` | lines do not sum to zero per (depositor, unit, item, lot); only `:transfer-ownership` may cross depositors |
 | `::ledger/negative-stock` | a physical position would go negative at the event's time **or any later time** |
 | `::ledger/conflicting-replay` | the event id exists with different content (the same content is a no-op, `:status :duplicate`) |
-| `::ledger/unknown-reference` | depositor, unit, item, handling unit or location does not exist |
+| `::ledger/unknown-reference` | depositor, unit, item, handling unit, location, order or allocation does not exist |
+| `::ledger/hu-split` | after the event, a handling unit would be in two places |
+| `::status/segregation` | in-bond goods into a bin not zoned `:in-bond` or `:exam` |
+| `::status/release-gate` | goods leaving custody (any line onto `outside-out`) while on hold, or in bond without release evidence |
+| `::status/release-without-evidence` | `:released` set other than by a `:release-evidence` event citing a gateway message (`rns:…`, `release-notice:…`) |
+| `::ledger/wrong-carrier` | goods leaving against an order with a carrier other than the order's |
+| `::ledger/allocation-closed` | picking or voiding an allocation twice |
 
 The checks run eagerly and again inside the transaction, which is the one
 that counts when two scanners race.
@@ -62,8 +68,26 @@ that counts when two scanners race.
                     :as-of-tx    some-tx})            ; as the book knew it then
 ```
 
+## Verbs (`kontor.custody.ops`)
+
+Each builds one event and goes through `record-event!`, so every check
+applies whichever surface calls it (screen, scanner, agent, API).
+
+- Master data: `define-unit!`, `define-hu!`, `define-bin!` (with zones)
+- Status: `arrive!` (optionally in bond), `release-evidence!`, `hold!`, `clear-hold!`
+- Inbound: `receive!` (good/damaged per tally session), `receipt-status` (declared vs received, over/short)
+- Moves: `move!`, `pack!`, `move-hu!` (the whole pallet, nested units included), `hu-contents`
+- Outbound: `create-order!` (names the carrier), `allocate!` (oldest first, decided in the transactor), `available`, `pick!`, `depart!`
+- `unit-card`: every event on a custody unit in order, its flags and stock. The custody record an audit asks for, and the client's tracking view.
+
+`scenario_test.clj` runs a consolidated container through a sufferance
+warehouse: arrival in bond, a tally with damage, putaway, a partial
+release that waits for the gateway message and goes only to the named
+carrier, and an exam hold.
+
 ## Status
 
-First slice: schema, single writer, on-hand. Next: handling-unit nesting,
-zone segregation, status flags and the release gate, allocations,
-corrections and closed billing periods, billing capture, clocks and exports.
+Done: schema, single writer, on-hand, status flags and the release gate,
+segregation, handling units, allocations, orders, the unit card. Next:
+error declarations and closed billing periods, counts, billing capture
+(activities → rated charges → draft invoice), clocks and exports.
