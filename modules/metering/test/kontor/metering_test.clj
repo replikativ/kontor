@@ -182,7 +182,7 @@
   (testing "if the id ever stops naming every dimension again, summarize!
             throws rather than silently dropping an accrual as :skipped"
     (let [conn (fresh-book)]
-      (with-redefs [meter/external-id (fn [period-key _gk] (str "fixed|" period-key))]
+      (with-redefs [meter/external-id (fn [& args] (str "fixed|" (last (butlast args))))]
         (meter/ensure-accounts! conn rows config)
         (let [e (try (meter/summarize! conn rows config)
                      nil

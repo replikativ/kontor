@@ -44,10 +44,20 @@ COGS-vs-R&D is the only account distinction; the caller supplies `:classify`
 (default: all COGS). `ensure-accounts!` idempotently creates the referenced
 accounts with the right types.
 
+## Other accruals
+
+The legs are config. `:legs` is `(fn [group-key] {:debit [path type] :credit
+[path type]})`; the default is the expense accrual above. `:id-prefix` keeps
+two kinds of accrual in one book apart, `:narration` names them, and
+`:reverse-on <date>` adds a reversing entry (id `…|reversal`) for an accrual
+the real invoice will replace. kontor-custody uses it to accrue a
+warehouse's unbilled storage and handling: Dr unbilled receivables, Cr
+warehousing income.
+
 ## Idempotency
 
 Each entry carries a deterministic `:external-id`
-(`kontor-meter|<period>|<project>|<provider>|<class>`). `summarize!` skips any
+(`kontor-meter|<period>|<project>|<provider>|<class>|<settlement>|<commodity>`). `summarize!` skips any
 that already exist, so re-running a period — or retrying after a crash between
 the meter read and the GL write — is a no-op. Cross-DB safe by construction.
 
