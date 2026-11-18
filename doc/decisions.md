@@ -425,7 +425,7 @@ Three computation styles dispatch `run-group-tax!`: `:single-base` (sum members'
 
 ### 9.2 Companion-module discipline
 
-A **companion module** (`kontor-asset`, `kontor-lease`, `kontor-inventory`, `kontor-procurement`, `kontor-sales`, `kontor-invoice`, `kontor-collections`, `kontor-expense`, `kontor-hr`, `kontor-disposal`, `kontor-partner`, `kontor-import-gleif`, `kontor-import-edgar`, `kontor-people-record`, payroll-* adapters, bank-* adapters):
+A **companion module** (`kontor-asset`, `kontor-lease`, `kontor-inventory`, `kontor-custody`, `kontor-procurement`, `kontor-sales`, `kontor-invoice`, `kontor-collections`, `kontor-expense`, `kontor-hr`, `kontor-disposal`, `kontor-partner`, `kontor-import-gleif`, `kontor-import-edgar`, `kontor-people-record`, payroll-* adapters, bank-* adapters):
 - owns its own namespace prefix(es), never touching kernel ones,
 - exposes one `install!` entry that registers schema + validators + providers,
 - depends on the kernel + (optionally) other companions; the kernel never depends on a companion,
@@ -469,6 +469,10 @@ Datahike's `:find` has **set** semantics, so `(sum ?amt)` over a relation bindin
 `(count ?e)` over an entity id and `(max ?x)` are safe (distinct by construction; idempotent under collapse). Everything else needs the `:with`. Enumerate by READING forms, not grepping — the sweep behind ADR-162 walked all 93 aggregate `:find` specs in the repo that way and found two production defects that a text search had previously missed. (ADR-162)
 
 ---
+
+### 9.6 Custody is not ownership
+
+Goods a warehouse holds for others (a 3PL, a customs sufferance or bonded warehouse) live in `kontor-custody`, never in `kontor-inventory`: nothing in custody is valued or posts to the GL, and a flag on a shared stock model is how that stops being true by accident. The ledger is append-only events with signed lines, **balanced between locations**. Receipt, shipment and shrinkage are moves to and from virtual locations, so every event sums to zero per (depositor, unit, item, lot), and only `:transfer-ownership` crosses depositors. A position is every dimension (depositor, custody unit, item, lot, handling unit, location, condition); balances are always derived on both time axes. The single writer `record-event!` checks conservation, non-negativity at every later valid time, and idempotent replay twice: eagerly for the error message, and inside the transaction for correctness. Customs rules (release gate, clocks, gateway messages) are configuration on top. (ADR-173)
 
 ## 10. McComb-aligned substrate seams
 

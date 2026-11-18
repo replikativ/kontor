@@ -10,6 +10,7 @@
                        "modules/collections/test"
                        "modules/asset/test"
                        "modules/inventory/test"
+                       "modules/custody/test"
                        "modules/expense/test"
                        "modules/lease/test"
                        "modules/hr/test"
