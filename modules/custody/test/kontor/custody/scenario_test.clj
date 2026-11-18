@@ -94,8 +94,10 @@
 
     (testing "the unit card is the custody record, in order"
       (let [card (ops/unit-card (d/db conn) "HB-7")]
-        (is (= [:receiving :storing :picking :release-evidence :departing :picking :departing]
-               (mapv :step (:events card))))
+        (is (= [:arriving :receiving :storing :picking :release-evidence :departing
+                :picking :holding :holding :departing]
+               (mapv :step (:events card)))
+            "the container's arrival and exam hold are on the house bill's card")
         (is (contains? (:flags card) :released))
         (is (= {{:location bond-dock :condition :damaged} 2M} (:on-hand card)))))))
 

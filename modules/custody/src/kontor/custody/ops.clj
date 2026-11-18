@@ -432,8 +432,8 @@
 ;; ============================================================================
 
 (defn unit-card
-  "Everything that happened to a custody unit, in order, with its flags and
-   stock now. This is the per-entry custody record a customs audit asks for,
+  "Everything that happened to a custody unit, in order — its lines, and
+   status changes on it or an ancestor — with its flags and stock now. This is the per-entry custody record a customs audit asks for,
    and what a client's tracking page shows."
   [db unit]
   (let [u (d/entity db [:kontor.custody.unit/id unit])
@@ -442,7 +442,10 @@
                            :where [?p :kontor.custody.position/unit ?u]
                            [?l :kontor.custody.line/position ?p]
                            [?l :kontor.custody.line/event ?e]] db ue)
-        flag-events (d/q '[:find [?e ...] :in $ ?u :where [?e :kontor.custody.event/units ?u]] db ue)
+        ;; status events on the unit AND its ancestors: a hold on the
+        ;; container holds the house bill, so it belongs on its card
+        flag-events (d/q '[:find [?e ...] :in $ [?u ...] :where [?e :kontor.custody.event/units ?u]]
+                         db (status/ancestors-and-self db ue))
         events (->> (distinct (concat line-events flag-events))
                     (map #(d/entity db %))
                     (sort-by (juxt :kontor.custody.event/time :db/id)))]
