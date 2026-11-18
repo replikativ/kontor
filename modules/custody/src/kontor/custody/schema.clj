@@ -326,9 +326,139 @@
     :db/valueType   :db.type/instant
     :db/cardinality :db.cardinality/one}])
 
+(def ^:private clock-attrs
+  [{:db/ident       :kontor.custody.unit/commodity-class
+    :db/valueType   :db.type/keyword
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Decides the storage-limit clock for goods under customs
+                     control (kontor.custody.clocks/limits): :general,
+                     :perishable, :nuclear, :restricted (firearms, weapons,
+                     tobacco, vaping), :spirits. Absent = :general."}])
+
+(def ^:private billing-attrs
+  [;; capture rules: which step yields which billable measurement
+   {:db/ident       :kontor.custody.rule/id
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique      :db.unique/identity}
+   {:db/ident       :kontor.custody.rule/step
+    :db/valueType   :db.type/keyword
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The event step it applies to, or :storage-day for the daily
+                     occupancy measurement."}
+   {:db/ident       :kontor.custody.rule/basis
+    :db/valueType   :db.type/keyword
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The charge basis, e.g. :handling/carton-in, :storage/carton-day."}
+   {:db/ident       :kontor.custody.rule/measure
+    :db/valueType   :db.type/keyword
+    :db/cardinality :db.cardinality/one
+    :db/doc         "How the quantity is measured (kontor.custody.capture/measures)."}
+
+   ;; activities: single-entry measurement rows
+   {:db/ident       :kontor.custody.activity/id
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique      :db.unique/identity
+    :db/doc         "depositor|basis|source|unit — deterministic, so capture and the
+                     daily storage run are idempotent."}
+   {:db/ident       :kontor.custody.activity/depositor
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.activity/unit
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.activity/basis
+    :db/valueType   :db.type/keyword
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.activity/qty
+    :db/valueType   :db.type/bigdec
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.activity/day
+    :db/valueType   :db.type/instant
+    :db/cardinality :db.cardinality/one
+    :db/doc         "When the billable thing happened (the event's valid time, or
+                     the storage day's start). Decides the billing period."}
+   {:db/ident       :kontor.custody.activity/event
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The custody event it was captured from, in the same transaction."}
+   {:db/ident       :kontor.custody.activity/voided-by
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The error declaration that voided its event."}
+
+   ;; waivers: explicitly unbilled, still accounted for
+   {:db/ident       :kontor.custody.waiver/id
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique      :db.unique/identity}
+   {:db/ident       :kontor.custody.waiver/activity
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.waiver/event
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.waiver/reason
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.waiver/actor
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one}
+
+   ;; rate card, versioned by valid time
+   {:db/ident       :kontor.custody.rate/id
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique      :db.unique/identity}
+   {:db/ident       :kontor.custody.rate/depositor
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Absent: the house rate, used when the depositor has none."}
+   {:db/ident       :kontor.custody.rate/basis
+    :db/valueType   :db.type/keyword
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.rate/price
+    :db/valueType   :db.type/bigdec
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.rate/valid-from
+    :db/valueType   :db.type/instant
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.rate/free-days
+    :db/valueType   :db.type/long
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Storage only: days from the unit's arrival that are not charged."}
+
+   ;; charges: activity × rate
+   {:db/ident       :kontor.custody.charge/id
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/unique      :db.unique/identity
+    :db/doc         "The activity's id: one charge per activity."}
+   {:db/ident       :kontor.custody.charge/activity
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.charge/rate
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.charge/price
+    :db/valueType   :db.type/bigdec
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.charge/amount
+    :db/valueType   :db.type/bigdec
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.charge/free?
+    :db/valueType   :db.type/boolean
+    :db/cardinality :db.cardinality/one}
+   {:db/ident       :kontor.custody.charge/invoice-line
+    :db/valueType   :db.type/ref
+    :db/cardinality :db.cardinality/one
+    :db/doc         "The kontor invoice line that bills it. Once set, the charge
+                     is final: re-rating reports a delta, never an edit."}])
+
 (def schema
   (vec (concat unit-attrs hu-attrs item-attrs position-attrs event-attrs line-attrs zone-attrs
-               order-attrs correction-attrs)))
+               order-attrs correction-attrs clock-attrs billing-attrs)))
 
 (defn install!
   "Install the custody schema (and kontor.inventory's, for facilities and

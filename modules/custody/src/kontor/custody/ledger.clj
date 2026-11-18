@@ -43,6 +43,7 @@
       :condition :good}            ; default :good"
   (:require [clojure.string :as str]
             [datahike.api :as d]
+            [kontor.custody.capture :as capture]
             [kontor.custody.status :as status]
             [kontor.validation :as validation])
   (:import [java.math BigDecimal]
@@ -511,7 +512,13 @@
         (check-closes! db (:closes ev))
         (let [ev-id (str "event/" id)
               positions (vals (into {} (map (juxt :key :tx))
-                                    (concat resolved (map :resolved figures))))]
+                                    (concat resolved (map :resolved figures))))
+              billing (concat
+                       (capture/activities-tx db ev ev-id resolved
+                                              (location-eid db (virtual :outside-in))
+                                              (location-eid db (virtual :outside-out)))
+                       (when (= :error-declaration step)
+                         (capture/void-tx db (:db/id (existing-event db corrects)) ev-id)))]
           {:resolved resolved
            :tx (-> (vec positions)
                    (conj (cond-> {:db/id ev-id
@@ -548,7 +555,8 @@
                                  :kontor.custody.count/position (str "pos/" key)
                                  :kontor.custody.count/expected expected
                                  :kontor.custody.count/counted counted})
-                              figures)))})))))
+                              figures))
+                   (into billing))})))))
 
 (defn- taken-from
   "Keys of the physical positions that `resolved` lines take from."

@@ -102,6 +102,28 @@
   (let [{:keys [flags]} (effective db unit-eid t)]
     (and (contains? flags :in-bond) (not (contains? flags :released)))))
 
+(defn arrival
+  "When a unit's clocks start (free storage time, the customs storage
+   limit): its own or an ancestor's arrival event, else its first line."
+  ^Date [db unit-eid]
+  (or (d/q '[:find (min ?t) .
+             :in $ [?u ...]
+             :where
+             [?e :kontor.custody.event/units ?u]
+             [?e :kontor.custody.event/step :arriving]
+             [?e :kontor.custody.event/time ?t]
+             (not-join [?e]
+               [?d :kontor.custody.event/corrects ?e]
+               [?d :kontor.custody.event/step :error-declaration])]
+           db (ancestors-and-self db unit-eid))
+      (d/q '[:find (min ?t) .
+             :in $ ?u
+             :where
+             [?p :kontor.custody.position/unit ?u]
+             [?l :kontor.custody.line/position ?p]
+             [?l :kontor.custody.line/time ?t]]
+           db unit-eid)))
+
 ;; ============================================================================
 ;; Checks called by the single writer
 ;; ============================================================================

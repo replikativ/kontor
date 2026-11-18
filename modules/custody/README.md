@@ -94,6 +94,54 @@ Nothing is edited.
                     :as-of-tx    some-tx})            ; as the book knew it then
 ```
 
+## Billing (`kontor.custody.billing`)
+
+Event → billable activity → rate → charge → invoice a person sends.
+
+- **Capture** happens in the event's own transaction. Rules are data in
+  the book (`define-rule!`: step, basis, measure such as `:pieces-in`), so
+  a billable step cannot be recorded without its billing trace. An error
+  declaration voids the wrong event's activities. `record-storage!` writes
+  one row per depositor × unit × basis × day, measured at day end;
+  re-running a day after a late fact corrects it.
+- **Rating** (`rate!`) prices activities against the rate card: house
+  rates, depositor overrides, versioned by valid time, free days from
+  the unit's arrival. A missing rate is reported, never billed as zero. A
+  charge already on an invoice is never changed; a different result comes
+  back as a delta for a credit or debit memo.
+- **Invoice** (`draft-invoice!`) turns a depositor's unbilled charges for a
+  period into a kontor draft invoice, one line per basis and price, with
+  every charge linked to its line. A person sends it with the country's
+  posting builder, e.g. `(kontor.l10n-ca.invoice/posting-builder
+  {:ship-to-province :ON})` for HST.
+- **Leakage** (`leakage`): activities with no charge, charges on no
+  invoice, billable events with no activity or waiver, stored days with no
+  storage row, and voided activities that were already invoiced. `waive!`
+  records an explicit decision not to bill.
+- **Accrual** (`accrue-unbilled!`) books rated but unbilled revenue at the
+  period's end (Dr unbilled receivables, Cr warehousing income per class),
+  reversed on the next period's first day, through kontor.metering.
+
+## Clocks (`kontor.custody.clocks`)
+
+Goods in bond and not released have a storage-limit clock from arrival,
+by commodity class (CBSA: 40 days general, 4 perishable, 14 nuclear, 14
+restricted with forfeiture, 21 spirits). `clocks` lists them soonest
+first; `unclaimed-list` is the list due on the first business day after
+a limit expires, with importer, address, quantity, description, arrival
+and CCN. Public holidays are not modelled yet.
+
+## Exports (`kontor.custody.export`)
+
+Each export takes a depositor and reads only that depositor's lines.
+
+- `stock-snapshot`: an 846-style inventory advice (on hand and allocated
+  per unit, item, lot and condition); `csv` for any rows.
+- `epcis-document` / `epcis-json`: the depositor's events as EPCIS 2.0
+  JSON-LD. Errors appear as `errorDeclaration` on the wrong event, with
+  its corrective event ids. An ownership transfer shows each side only
+  itself.
+
 ## Verbs (`kontor.custody.ops`)
 
 Each builds one event and goes through `record-event!`, so every check
@@ -117,8 +165,13 @@ carrier, and an exam hold.
 
 ## Status
 
-Done: schema, single writer, on-hand, status flags and the release gate,
-segregation, handling units, allocations, orders, the unit card, error
-declarations, counts, closed billing periods, ownership transfer. Next:
-billing capture (activities → rated charges → draft invoice), clocks and
-exports.
+Done: steps 1–10 of the prototype plan. Schema, single writer, on-hand,
+status flags and the release gate, segregation, handling units,
+allocations, orders, the unit card, error declarations, counts, closed
+billing periods, ownership transfer, billing from capture to a sent
+invoice, accrual, clocks and exports.
+
+Not yet: tiered rates and per-invoice minimums, declaring a pick in error
+(its allocations would have to reopen), public holidays for the clocks,
+filing the unclaimed list (an authority-report record), real X12 encoding,
+GS1 identifiers in the EPCIS export.

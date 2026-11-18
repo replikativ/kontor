@@ -32,14 +32,18 @@
 ;; ============================================================================
 
 (defn define-unit!
-  "A custody unit. `:parent` is another unit's id."
+  "A custody unit. `:parent` is another unit's id; `:consignee` a partner
+   external id (the importer); `:commodity-class` sets its storage-limit
+   clock (`kontor.custody.clocks`)."
   [conn {:keys [id kind depositor parent refs description declared-pieces
-                declared-weight-kg declared-volume-m3]}]
+                declared-weight-kg declared-volume-m3 consignee commodity-class]}]
   (d/transact conn
               [(cond-> {:kontor.custody.unit/id id
                         :kontor.custody.unit/kind kind
                         :kontor.custody.unit/depositor [:kontor.partner/external-id depositor]}
                  parent (assoc :kontor.custody.unit/parent [:kontor.custody.unit/id parent])
+                 consignee (assoc :kontor.custody.unit/consignee [:kontor.partner/external-id consignee])
+                 commodity-class (assoc :kontor.custody.unit/commodity-class commodity-class)
                  (seq refs) (assoc :kontor.custody.unit/refs (set refs))
                  description (assoc :kontor.custody.unit/description description)
                  declared-pieces (assoc :kontor.custody.unit/declared-pieces (bigdec declared-pieces))
