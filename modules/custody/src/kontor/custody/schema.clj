@@ -354,6 +354,11 @@
     :db/valueType   :db.type/keyword
     :db/cardinality :db.cardinality/one
     :db/doc         "How the quantity is measured (kontor.custody.capture/measures)."}
+   {:db/ident       :kontor.custody.rule/facility
+    :db/valueType   :db.type/string
+    :db/cardinality :db.cardinality/one
+    :db/doc         "Facility code the rule is limited to (absent: every facility).
+                     A customs shed bills carton-days, a DC pallet-days."}
 
    ;; activities: single-entry measurement rows
    {:db/ident       :kontor.custody.activity/id

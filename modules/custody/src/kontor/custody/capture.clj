@@ -14,12 +14,17 @@
      :pieces-moved  pieces put onto physical locations
      :lines         physical lines put onto (pick lines)
      :events        1 when the event touches the unit
+     :hus-in        handling units (pallets) put onto physical locations
+     :hus-out       handling units taken off physical locations in an
+                    event that sends goods out of custody
 
+   A rule with a `:facility` applies only to events with a physical line
+   in that facility (and its storage rows only to stock there).
    Daily storage rules (step :storage-day) are measured by
    `kontor.custody.billing/record-storage!`, not here."
   (:require [datahike.api :as d]))
 
-(def measures #{:pieces-in :pieces-out :pieces-moved :lines :events})
+(def measures #{:pieces-in :pieces-out :pieces-moved :lines :events :hus-in :hus-out})
 
 (def storage-measures
   "Measures for :storage-day rules: pieces on hand, distinct handling units
@@ -27,15 +32,22 @@
   #{:pieces :hus :units})
 
 (defn rules
-  "[[basis measure] …] for `step`."
+  "[[basis measure facility-or-nil] …] for `step`."
   [db step]
-  (sort (d/q '[:find ?basis ?measure
-               :in $ ?step
-               :where
-               [?r :kontor.custody.rule/step ?step]
-               [?r :kontor.custody.rule/basis ?basis]
-               [?r :kontor.custody.rule/measure ?measure]]
-             db step)))
+  (sort-by (juxt first second)
+           (d/q '[:find ?basis ?measure ?fac
+                  :in $ ?step
+                  :where
+                  [?r :kontor.custody.rule/step ?step]
+                  [?r :kontor.custody.rule/basis ?basis]
+                  [?r :kontor.custody.rule/measure ?measure]
+                  [(get-else $ ?r :kontor.custody.rule/facility :any) ?fac]]
+                db step)))
+
+(defn location-facility
+  "The facility code of a location eid."
+  [db loc-eid]
+  (get-in (d/entity db loc-eid) [:kontor.facility-location/facility :kontor.facility/code]))
 
 (defn- measure [m in-eid out-eid lines]
   (case m
@@ -49,16 +61,24 @@
                                      :when (and physical? (pos? qty))]
                                  qty))
     :lines        (bigdec (count (filter #(and (:physical? %) (pos? (:qty %))) lines)))
-    :events       1M))
+    :events       1M
+    :hus-in       (bigdec (count (distinct (keep #(when (and (:physical? %) (pos? (:qty %))) (:hu-eid %))
+                                                  lines))))
+    :hus-out      (if (some #(and (= out-eid (:location-eid %)) (pos? (:qty %))) lines)
+                    (bigdec (count (distinct (keep #(when (and (:physical? %) (neg? (:qty %))) (:hu-eid %))
+                                                   lines))))
+                    0M)))
 
 (defn activities-tx
   "Activity rows for an event about to be recorded. `resolved` are its
    resolved lines; `ev-tempid` the event's tempid in the transaction."
   [db {:keys [id step time]} ev-tempid resolved in-eid out-eid]
-  (let [rs (rules db step)]
+  (let [rs (rules db step)
+        facilities (into #{} (comp (filter :physical?) (map #(location-facility db (:location-eid %)))) resolved)]
     (when (seq rs)
       (for [[[dep unit] lines] (group-by (fn [{[dep unit] :group}] [dep unit]) resolved)
-            [basis m] rs
+            [basis m fac] rs
+            :when (or (= :any fac) (facilities fac))
             :let [q (measure m in-eid out-eid lines)]
             :when (pos? q)]
         {:kontor.custody.activity/id

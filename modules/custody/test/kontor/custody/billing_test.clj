@@ -192,3 +192,33 @@
     (let [{:keys [unrated]} (billing/rate! conn {:from nov-1 :to dec-1})]
       (is (= 1 (count unrated)))
       (is (re-find #"carton-out-express" (first unrated))))))
+
+(deftest rules-are-scoped-to-a-facility
+  (testing "a customs shed bills cartons, a DC bills pallets; neither bills the other's stock"
+    (let [conn (book)]
+      (d/transact conn [[:db/retractEntity [:kontor.custody.rule/id "receiving|handling/carton-in"]]
+                        [:db/retractEntity [:kontor.custody.rule/id "storage-day|storage/carton-day"]]])
+      (d/transact conn [{:db/id "shed" :kontor.facility/code "SHED" :kontor.facility/name "Shed"
+                         :kontor.facility/type :warehouse}
+                        {:kontor.facility-location/facility "shed" :kontor.facility-location/seq-id "S-01"
+                         :kontor.facility-location/type :bulk}])
+      (doseq [r [{:step :receiving :basis :handling/carton-in :measure :pieces-in :facility "SHED"}
+                 {:step :receiving :basis :handling/pallet-in :measure :hus-in :facility "DC"}
+                 {:step :storage-day :basis :storage/carton-day :measure :pieces :facility "SHED"}
+                 {:step :storage-day :basis :storage/pallet-day :measure :hus :facility "DC"}]]
+        (billing/define-rule! conn r))
+      (ops/define-hu! conn {:id "P-1" :type :pallet})
+      (ops/define-hu! conn {:id "P-2" :type :pallet})
+      (ops/receive! conn {:unit "HB-1" :to lt/a01 :good 12 :hu "P-1" :time (at 1 9)})
+      (ops/receive! conn {:unit "HB-1" :to lt/a01 :good 12 :hu "P-2" :time (at 1 9)})
+      (ops/receive! conn {:unit "HB-2" :to ["SHED" "S-01"] :good 5 :time (at 1 9)})
+      (billing/record-storage! conn (at 2 0))
+      (is (= #{["D-ACME" :handling/pallet-in 1M] ["D-BETA" :handling/carton-in 5M]
+               ["D-ACME" :storage/pallet-day 2M] ["D-BETA" :storage/carton-day 5M]}
+             (set (d/q '[:find ?dep ?b ?q
+                         :where [?a :kontor.custody.activity/basis ?b]
+                         [?a :kontor.custody.activity/qty ?q]
+                         [?a :kontor.custody.activity/depositor ?d]
+                         [?d :kontor.partner/external-id ?dep]]
+                       (d/db conn))))
+          "each pallet receipt is one pallet-in; two pallets stored; Beta's cartons in the shed"))))

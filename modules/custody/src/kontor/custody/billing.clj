@@ -60,16 +60,18 @@
 (defn define-rule!
   "`{:step :receiving :basis :handling/carton-in :measure :pieces-in}`; for
    storage, `:step :storage-day` with a measure from
-   `capture/storage-measures`."
-  [conn {:keys [step basis measure]}]
+   `capture/storage-measures`. `:facility` limits it to one facility."
+  [conn {:keys [step basis measure facility]}]
   (when-not (if (= :storage-day step)
               (capture/storage-measures measure)
               (capture/measures measure))
     (refuse ::unknown-measure "Unknown measure for this step" {:step step :measure measure}))
-  (d/transact conn [{:kontor.custody.rule/id (str (symbol step) "|" (symbol basis))
-                     :kontor.custody.rule/step step
-                     :kontor.custody.rule/basis basis
-                     :kontor.custody.rule/measure measure}]))
+  (d/transact conn [(cond-> {:kontor.custody.rule/id (str (symbol step) "|" (symbol basis)
+                                                         (when facility (str "|" facility)))
+                             :kontor.custody.rule/step step
+                             :kontor.custody.rule/basis basis
+                             :kontor.custody.rule/measure measure}
+                      facility (assoc :kontor.custody.rule/facility facility))]))
 
 (defn define-rate!
   "A rate from `:valid-from` on; `:depositor` absent for the house rate."
@@ -109,11 +111,13 @@
   (let [day (day-start day)
         end (Date. (+ (.getTime day) (dec day-ms)))
         rules (capture/rules db :storage-day)
-        stock (ledger/on-hand db {:as-of-valid end :group-by [:depositor :unit :hu]})
+        stock (ledger/on-hand db {:as-of-valid end :group-by [:depositor :unit :hu :location]})
         per-unit (group-by (juxt :depositor :unit) (keys stock))]
     (when (seq rules)
-      (for [[[dep unit] ks] per-unit
-            [basis measure] rules
+      (for [[[dep unit] all-ks] per-unit
+            [basis measure fac] rules
+            :let [ks (if (= :any fac) all-ks (filter #(= fac (first (:location %))) all-ks))]
+            :when (seq ks)
             :let [q (case measure
                       :pieces (reduce + 0M (map stock ks))
                       :hus (bigdec (count (distinct (keep :hu ks))))

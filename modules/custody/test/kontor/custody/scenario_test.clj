@@ -123,3 +123,16 @@
       (ops/move-hu! conn {:hu "PLT-1" :to b02 :time (at 0 12)})
       (is (= {{:hu "PLT-1" :location b02} 10M {:hu nil :location b01} 18M}
              (ledger/on-hand (d/db conn) {:group-by [:hu :location]}))))))
+
+(deftest pallets-leave-whole
+  (let [conn (lt/bootstrap)]
+    (ops/define-hu! conn {:id "P-1" :type :pallet})
+    (ops/define-hu! conn {:id "P-2" :type :pallet})
+    (ops/receive! conn {:unit "HB-1" :to lt/dock :good 12 :hu "P-1" :time (at 0 9)})
+    (ops/receive! conn {:unit "HB-1" :to lt/dock :good 10 :hu "P-2" :time (at 0 9)})
+    (ops/move-hu! conn {:hu "P-1" :to lt/a01 :time (at 0 10)})
+    (is (= :recorded (:status (ops/depart-hus! conn {:hus ["P-1"] :carrier "C" :time (at 1 9)}))))
+    (is (= {{:hu "P-2" :location lt/dock} 10M}
+           (ledger/on-hand (d/db conn) {:group-by [:hu :location]}))
+        "one pallet left whole; the other stays")
+    (is (= ::ops/empty-hu (refusal #(ops/depart-hus! conn {:hus ["P-1"] :carrier "C" :time (at 1 10)}))))))

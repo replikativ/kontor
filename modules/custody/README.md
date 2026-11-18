@@ -99,8 +99,11 @@ Nothing is edited.
 Event → billable activity → rate → charge → invoice a person sends.
 
 - **Capture** happens in the event's own transaction. Rules are data in
-  the book (`define-rule!`: step, basis, measure such as `:pieces-in`), so
-  a billable step cannot be recorded without its billing trace. An error
+  the book (`define-rule!`: step, basis, measure such as `:pieces-in` or
+  `:hus-in`, optionally a `:facility`), so a billable step cannot be
+  recorded without its billing trace. A rule scoped to a facility applies
+  only to events and stock there: a customs shed bills cartons, a DC
+  pallets, from the same book. An error
   declaration voids the wrong event's activities. `record-storage!` writes
   one row per depositor × unit × basis × day, measured at day end;
   re-running a day after a late fact corrects it.
@@ -151,7 +154,7 @@ applies whichever surface calls it (screen, scanner, agent, API).
 - Status: `arrive!` (optionally in bond), `release-evidence!`, `hold!`, `clear-hold!`
 - Inbound: `receive!` (good/damaged per tally session), `receipt-status` (declared vs received, over/short)
 - Moves: `move!`, `pack!`, `move-hu!` (the whole pallet, nested units included), `hu-contents`
-- Outbound: `create-order!` (names the carrier), `allocate!` (oldest first, decided in the transactor), `available`, `pick!`, `depart!`
+- Outbound: `create-order!` (names the carrier), `allocate!` (oldest first, decided in the transactor), `available`, `pick!`, `depart!`, `depart-hus!` (whole pallets, the distribution centre's release)
 - Corrections: `declare-error!` (with `:corrective` events built by `receive-event`, `move-event`), `adjust!` (to `:loss` / from `:found`, with a reason)
 - Counts: `count-sheet`, `count!`, `count-figures`
 - Ownership: `transfer-ownership!` (with a reason)

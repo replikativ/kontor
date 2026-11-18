@@ -328,6 +328,26 @@
                          {:position {:depositor dep :unit unit :location (ledger/virtual :outside-out)}
                           :qty qty}]))))
 
+(defn depart-hus!
+  "Handling units (pallets) leave custody whole, everything on and nested
+   in them, in one event, with `:carrier`. The release gate applies as for
+   any departure; with `:order` the carrier is checked against it. This is
+   the distribution centre's release: by pallet, not by piece count."
+  [conn {:keys [hus carrier order] :as opts}]
+  (let [db (d/db conn)
+        contents (mapcat #(hu-contents db %) hus)]
+    (when (empty? contents)
+      (throw (ex-info "Nothing on these handling units" {:type ::empty-hu :hus hus})))
+    (ledger/record-event!
+     conn (cond-> (assoc (base :departing opts)
+                         :carrier carrier
+                         :lines (vec (mapcat (fn [[pos q]]
+                                               [{:position pos :qty (- q)}
+                                                {:position (assoc pos :hu nil :location (ledger/virtual :outside-out))
+                                                 :qty q}])
+                                             contents)))
+            order (assoc :order order)))))
+
 ;; ============================================================================
 ;; Ownership, corrections, counts, closed periods
 ;; ============================================================================
