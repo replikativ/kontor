@@ -201,7 +201,8 @@ XRechnung).
 |---|---|
 | `asset` | Asset register + depreciation books |
 | `lease` | IFRS 16 / ASC 842 lessee accounting |
-| `inventory` | FIFO / LIFO / WAC valuation |
+| [`inventory`](modules/inventory/README.md) | Owned stock, bins, reservations, counts and valuation |
+| [`custody`](modules/custody/README.md) | Depositor-owned freight, warehouse operations, handling and storage billing |
 | `expense` | Per-diem + reimbursement |
 | `procurement` | Drop-ship + substitute + replacement + upgrade |
 | `sales` / `invoice` / `collections` | Order → invoice → AR aging |

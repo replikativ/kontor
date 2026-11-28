@@ -187,8 +187,9 @@
                 {:db db :date date}))
              lines))))
 
-(defn plan-ca-invoice-tx-data
-  "Pure tx-data builder for a Canadian sales invoice (ADR-068).
+(defn ca-invoice-posting-input
+  "The posting input (`{:transaction … :postings …}`, the shape
+   `kontor.posting/build-transaction` takes) for a Canadian sales invoice.
 
    Required input:
      {:kontor.invoice/external-id      <string>
@@ -221,11 +222,7 @@
      :commodity    — commodity symbol (default \"CAD\").
      :journal-code — journal code (default \"INV\").
 
-   Returns a tx-data vector ready for
-   `kontor.validation/transact-with-validation`.
-
-   The builder enforces sum-to-zero per the kernel rules (via
-   `kontor.posting/build-transaction`)."
+   Returns the posting input; `plan-ca-invoice-tx-data` builds it."
   [db invoice {:keys [codes commodity journal-code]
                :or {codes {} commodity default-commodity
                     journal-code default-journal-code}}]
@@ -277,7 +274,33 @@
                   buyer (assoc :kontor.transaction/partner buyer))
         input {:transaction tx-base
                :postings (into [debit-post] (into rev-posts tax-posts))}]
-    (posting/build-transaction input)))
+    input))
+
+(defn plan-ca-invoice-tx-data
+  "Pure tx-data builder for a Canadian sales invoice (ADR-068): the
+   `ca-invoice-posting-input` through `kontor.posting/build-transaction`,
+   which enforces sum-to-zero per the kernel rules. See
+   `ca-invoice-posting-input` for the input shape and options."
+  [db invoice opts]
+  (posting/build-transaction (ca-invoice-posting-input db invoice opts)))
+
+(defn posting-builder
+  "A `posting-builder` for `kontor.document.invoice/send!`: posts a kernel
+   draft invoice the Canadian way (Dr AR / Cr sales / Cr GST/HST, PST, QST
+   per authority). The kernel invoice carries no place of supply, so the
+   caller names it: `(posting-builder {:ship-to-province :ON})`. Other opts
+   as for `ca-invoice-posting-input`."
+  [{:keys [ship-to-province] :as opts}]
+  (fn [db inv]
+    (ca-invoice-posting-input
+     db
+     (cond-> {:kontor.invoice/external-id (:kontor.invoice/external-id inv)
+              :kontor.invoice/issue-date (:kontor.invoice/issue-date inv)
+              :kontor.invoice/ship-to-province ship-to-province
+              :kontor.invoice/lines (:kontor.invoice/lines inv)}
+       (:kontor.invoice/buyer inv)
+       (assoc :kontor.invoice/buyer (get-in inv [:kontor.invoice/buyer :db/id])))
+     (dissoc opts :ship-to-province))))
 
 (defn post-ca-invoice!
   "Side-effecting wrapper around `plan-ca-invoice-tx-data` (ADR-068).

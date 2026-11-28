@@ -45,6 +45,15 @@
    reads as `:skipped`, indistinguishable from a legitimate re-run
    (note 198 audit HIGH-6).
 
+   ## Other accruals
+
+   The legs are configurable (`:legs`, see `expense-legs`), so the same
+   summarizer books revenue accruals too: kontor-custody accrues a 3PL's
+   rated-but-unbilled storage and handling as Dr unbilled receivables /
+   Cr warehousing income, with `:reverse-on` reversing it on the next
+   period's first day and `:id-prefix` keeping its ids apart from the
+   AI-compute accruals in the same book.
+
    ## Settlement, closing the loop
 
    `settle!` books the real provider invoice against the same counter
@@ -86,6 +95,22 @@
          (:prepaid-prefix accounts))
        ":" (provider-seg provider)))
 
+(defn expense-legs
+  "The default `:legs`: an expense accrual. Dr the class's expense account,
+   Cr prepaid credits (:prepaid) or the accrued liability (:postpaid)."
+  [accounts]
+  (fn [{:keys [class settlement provider]}]
+    {:debit  [(expense-account accounts class) :expense]
+     :credit [(counter-account accounts settlement provider)
+              (case settlement :postpaid :liability :asset)]}))
+
+(defn- legs-fn
+  "`:legs` from config — `(fn [group-key] {:debit [path type] :credit [path type]})`
+   — or the expense accrual. A revenue accrual (a 3PL's unbilled storage
+   and handling) passes Dr unbilled receivables / Cr the revenue class."
+  [{:keys [legs accounts]}]
+  (or legs (expense-legs (merge default-accounts accounts))))
+
 ;; ============================================================================
 ;; Ensure accounts (idempotent)
 ;; ============================================================================
@@ -95,16 +120,18 @@
    (by `:kontor.account/path` identity), with the right account type
    (:expense for the class accounts, :asset for prepaid, :liability for
    accrued). Returns conn. Lets a consumer avoid pre-enumerating the CoA."
-  [conn rows {:keys [classify accounts] :or {classify (constantly :cogs)}}]
-  (let [accounts (merge default-accounts accounts)
+  [conn rows {:keys [classify] :or {classify (constantly :cogs)} :as config}]
+  (let [legs     (legs-fn config)
         db       @conn
         existing (set (d/q '[:find [?p ...] :where [_ :kontor.account/path ?p]] db))
         needed   (into #{}
                        (mapcat (fn [{:keys [settlement dimensions]}]
-                                 (let [cls (classify dimensions)]
-                                   [[(expense-account accounts cls) :expense]
-                                    [(counter-account accounts settlement (:provider dimensions))
-                                     (case settlement :postpaid :liability :asset)]])))
+                                 (let [{:keys [debit credit]}
+                                       (legs {:class (classify dimensions)
+                                              :settlement settlement
+                                              :provider (:provider dimensions)
+                                              :project (:project dimensions)})]
+                                   [debit credit])))
                        rows)
         tx       (for [[path typ] needed :when (not (existing path))]
                    {:kontor.account/path path :kontor.account/type typ})]
@@ -136,40 +163,56 @@
 
 (defn external-id
   "The deterministic idempotency key for one accrual entry. MUST name every
-   dimension of [[group-key]] — see the namespace docstring."
-  [period-key {:keys [project provider class settlement commodity]}]
-  (str "kontor-meter|" period-key
+   dimension of [[group-key]] — see the namespace docstring. `prefix`
+   (default \"kontor-meter\") keeps two accrual kinds in one book apart."
+  ([period-key gk] (external-id "kontor-meter" period-key gk))
+  ([prefix period-key {:keys [project provider class settlement commodity]}]
+  (str prefix "|" period-key
        "|" (seg project)
        "|" (seg (or provider :unknown))
        "|" (seg class)
        "|" (seg settlement)
-       "|" (seg commodity)))
+       "|" (seg commodity))))
 
 (defn accrual-entries
   "Pure: subledger `rows` + config → a seq of `kontor.book/entry!` opts maps,
    one balanced accrual per (project, class, settlement, provider, commodity).
-   Requires `:journal` + `:effective-date` + `:period-key` in config."
-  [rows {:keys [period-key effective-date posted-at journal classify accounts]
-         :or   {classify (constantly :cogs)}}]
-  (let [accounts  (merge default-accounts accounts)
+   Requires `:journal` + `:effective-date` + `:period-key` in config.
+
+   Optional: `:legs` (see [[legs-fn]]; default an expense accrual),
+   `:id-prefix` (default \"kontor-meter\"), `:narration` (default \"AI
+   compute accrual\"), and `:reverse-on` — a date on which each accrual is
+   reversed (the next period's first day, for an accrual that the real
+   invoice will replace); the reversal's id is the accrual's plus
+   \"|reversal\"."
+  [rows {:keys [period-key effective-date posted-at journal classify id-prefix narration
+                reverse-on]
+         :or   {classify (constantly :cogs) id-prefix "kontor-meter"
+                narration "AI compute accrual"}
+         :as config}]
+  (let [legs      (legs-fn config)
         posted-at (or posted-at effective-date)]        ; accruals are born sealed
-    (for [[{:keys [project provider class settlement commodity] :as gk} rs]
-          (group-by #(group-key classify %) rows)]
-      (let [amt  (reduce m/add (map :money rs))         ; same commodity per group
-            exp  (expense-account accounts class)
-            ctr  (counter-account accounts settlement provider)
-            ext  (external-id period-key gk)
-            dims {:project project :provider provider}]
-        {:journal        journal
-         :effective-date effective-date
-         :posted-at      posted-at
-         :external-id    ext
-         :narration      (str "AI compute accrual " period-key)
-         :commodity      commodity
-         :postings       [{:account [:kontor.account/path exp]
-                           :amount (:amount amt) :dimensions dims}
-                          {:account [:kontor.account/path ctr]
-                           :amount (:amount (m/neg amt)) :dimensions dims}]}))))
+    (mapcat
+     (fn [[{:keys [project provider commodity] :as gk} rs]]
+       (let [amt  (reduce m/add (map :money rs))         ; same commodity per group
+             {[dr _] :debit [cr _] :credit} (legs gk)
+             ext  (external-id id-prefix period-key gk)
+             dims {:project project :provider provider}
+             entry (fn [ext date sign text]
+                     {:journal        journal
+                      :effective-date date
+                      :posted-at      (if (= date effective-date) posted-at date)
+                      :external-id    ext
+                      :narration      text
+                      :commodity      commodity
+                      :postings       [{:account [:kontor.account/path dr]
+                                        :amount (:amount (sign amt)) :dimensions dims}
+                                       {:account [:kontor.account/path cr]
+                                        :amount (:amount (m/neg (sign amt))) :dimensions dims}]})]
+         (cond-> [(entry ext effective-date identity (str narration " " period-key))]
+           reverse-on (conj (entry (str ext "|reversal") reverse-on m/neg
+                                   (str "Reversal: " narration " " period-key))))))
+     (group-by #(group-key classify %) rows))))
 
 ;; ============================================================================
 ;; Summarize (idempotent post through the gate)

@@ -5,6 +5,8 @@ Physical stock ledger + facilities + reservations + cycle counts for
 half is the kernel's `:valuation-*` family (FIFO / LIFO / WA / standard
 cost via the `CostingProvider` protocol — ADR-029).
 
+For freight held on behalf of a depositor, see the [warehouse custody guide](../custody/README.md).
+
 ## What it does
 
 Inventory in an ERP is two systems pretending to be one: a *physical*
