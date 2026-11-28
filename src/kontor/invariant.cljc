@@ -28,7 +28,7 @@
    Kept verbatim (apart from namespace renames and a defensive `:default`
    `get-attribute` method): the query validator, the `get-attribute`
    multimethod (so callers can extend it for custom tx-fn shapes), the
-   `sanitize-schema` + `invariant-holds?` + `assert-invariants` pipeline.
+   `prepare-transition` + `holds-on-transition?` + `assert-invariants` pipeline.
 
    See ADR-011 + research note 04 for the kernel's adoption.
 
@@ -309,38 +309,31 @@
              (apply d/q q sources))
      :cljs (apply d/q q sources)))
 
-(defn- invariant-holds? [inv-qs conn tx-data schema]
-  ;; Datahike's `dc/empty-db` defaults to `:schema-flexibility :read`,
-  ;; whose validator rejects predeclared scalar types
-  ;; (string/long/bigdec/...). When the source conn was opened with
-  ;; `:write` flexibility (the kernel-recommended setting for
-  ;; accounting), pass that through so `empty-db` accepts the same
-  ;; schema. We read the conn's resolved flexibility off the live db
-  ;; value rather than reaching into the config; this works for both
-  ;; legacy and current datahike layouts.
-  (let [flex   (or (:schema-flexibility @conn)
-                   (get-in @conn [:config :schema-flexibility])
-                   :read)
-        schema (sanitize-schema schema)
-        db     @conn
-        ;; Seed the empty-db with the entities referenced by lookup-refs
-        ;; in tx-data, using the eid + identifying attr from the live db.
-        ;; Without this seed, the third source (`$empty+txs`) fails on
-        ;; any tx-data that contains lookup-refs like
-        ;; `[:kontor.commodity/symbol "USD"]` — datahike's `db-with`
-        ;; can't resolve them against a literally-empty db.
-        refs        (collect-lookup-refs tx-data)
-        seed        (seed-from-lookup-refs db refs)
-        empty-db    (dc/empty-db schema {:schema-flexibility flex})
-        empty+seed  (if (seq seed) (dc/db-with empty-db seed) empty-db)]
-    (run-inv-query (edn/read-string inv-qs)
-                   ;; current state
-                   db
-                   ;; apply transaction to current state
-                   (dc/db-with db tx-data)
-                   ;; empty database + lookup-ref seeds, with transaction applied
-                   (dc/db-with empty+seed tx-data)
-                   tx-data)))
+(defn- isolated-tx-db [db tx-data]
+  (let [flex (or (:schema-flexibility db) (get-in db [:config :schema-flexibility]) :read)
+        seed (seed-from-lookup-refs db (collect-lookup-refs tx-data))
+        empty-db (dc/empty-db (sanitize-schema (:schema db)) {:schema-flexibility flex})]
+    (dc/db-with (if (seq seed) (dc/db-with empty-db seed) empty-db) tx-data)))
+
+(defn prepare-transition
+  "Prepare the inputs for invariants from a Datahike tx-report and the original
+   transaction forms that produced it. Both snapshots and the resolved change
+   datoms come directly from the report. The legacy isolated transaction DB is
+   built on first use and shared across queries on this transition."
+  [{:keys [db-before db-after tx-data] :as report} forms]
+  (when-not (and db-before db-after (some? tx-data))
+    (throw (ex-info "Expected a Datahike transaction report" {:type :invariant/invalid-report})))
+  (assoc (select-keys report [:db-before :db-after :tx-data])
+         :forms forms
+         ::isolated (delay (isolated-tx-db db-before forms))))
+
+(defn holds-on-transition?
+  "Evaluate a trusted, registered four-source Kontor invariant on a prepared
+   transition. The fourth query source contains the submitted transaction forms.
+   Callers needing resolved additions and retractions can read :tx-data on the
+   transition. Registration and execution budgets are the host's responsibility."
+  [query {:keys [db-before db-after forms] :as transition}]
+  (run-inv-query query db-before db-after @(::isolated transition) forms))
 
 (defn- spread-attrs
   "`get-attribute` returns either a single attribute (for tuple tx forms)
@@ -364,7 +357,8 @@
   [conn tx-data]
   (let [attr-txs (mapcat spread-attrs tx-data)
         attrs    (distinct (map first attr-txs))
-        schema   (:schema @conn)]
+        db       @conn
+        transition (delay (prepare-transition (d/with db tx-data) tx-data))]
     (doseq [[a tx] attr-txs
             :when (= a :invariant/query)
             :let  [v (cond
@@ -375,9 +369,9 @@
       (assert-valid-query (edn/read-string v)))
 
     (doseq [a attrs
-            :let  [inv-qs (d/q invariant-query @conn a)]
+            :let  [inv-qs (d/q invariant-query db a)]
             :when inv-qs]
-      (when-not (invariant-holds? inv-qs conn tx-data schema)
+      (when-not (holds-on-transition? (edn/read-string inv-qs) @transition)
         ;; Name the rule + surface the offending values, so the exception is
         ;; self-diagnosing rather than an opaque "Invariant mismatch"
         ;; (note-196 F3). `:rule` is the keyed attribute — the invariant's
