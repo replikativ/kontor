@@ -243,3 +243,21 @@
 ;; txs), so we don't test it here. If a consumer hits the case, the
 ;; resulting error surfaces on the live-db side first — the invariant
 ;; pipeline isn't introducing the problem.
+
+(deftest prepared-transition-keeps-the-reports-basis
+  (let [conn (mini-conn)
+        forms [{:db/id "p1" :posting/account [:account/code "1000"]}]
+        report (d/with @conn forms)
+        transition (inv/prepare-transition report forms)
+        query (clojure.edn/read-string
+               (d/q '[:find ?q . :where [?e :invariant/rule :posting/account] [?e :invariant/query ?q]]
+                    @conn))]
+    (try
+      (d/transact conn [{:db/id [:account/code "1000"] :account/active false}])
+      (is (identical? (:db-before report) (:db-before transition)))
+      (is (identical? (:db-after report) (:db-after transition)))
+      (is (identical? (:tx-data report) (:tx-data transition)))
+      (is (true? (inv/holds-on-transition? query transition)))
+      (is (false? (inv/holds-on-transition? query (inv/prepare-transition (d/with @conn forms) forms))))
+      (is (thrown? clojure.lang.ExceptionInfo (inv/prepare-transition {} forms)))
+      (finally (d/release conn)))))

@@ -213,6 +213,27 @@ Together: **the substrate is correct by default**. Pass invalid
 tx-data, get a typed exception. The application code doesn't need to
 remember to call validators — the gate calls them, every time.
 
+### Checking a prepared Datahike transition
+
+A host that already has a transaction report can reuse its immutable snapshots
+for trusted, registered Kontor invariants. Pass the same transaction forms
+that produced the report. Evaluate several queries on the same transition to
+share the isolated transaction database used by four-source invariants.
+
+```clojure
+(require '[datahike.api :as d] '[kontor.invariant :as inv])
+
+(let [report (d/with db tx-data)
+      transition (inv/prepare-transition report tx-data)]
+  (every? #(inv/holds-on-transition? % transition) registered-queries))
+```
+
+Each query receives the before database, after database, the isolated database
+seeded for lookup refs, and the submitted operations. The resolved assertions
+and retractions are available as `(:tx-data transition)`. A host decides how
+to authorize, dispatch and commit. Kontor applications using the ordinary
+gate keep its registration, validation and settlement behavior.
+
 ## The transact programming model (post-Stage-P / ADR-068)
 
 Every business-write transactor in kontor splits into a **pure
