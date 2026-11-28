@@ -69,17 +69,47 @@
                                                    lines))))
                     0M)))
 
+(defn- scoped-pieces
+  "Attribute a boundary crossing to its physical bins within one conserved
+   stock identity. Signed lines do not pair an individual source and sink."
+  [m in-eid out-eid facility lines]
+  (let [in? (= :pieces-in m)
+        boundary (measure m in-eid out-eid lines)
+        endpoints (filter #(if in? (pos? (:qty %)) (neg? (:qty %))) lines)
+        pieces #(reduce + 0M (map (comp abs :qty) %))
+        local (pieces (filter #(= facility (:facility %)) endpoints))
+        total (pieces endpoints)]
+    (cond
+      (or (zero? local) (zero? boundary)) 0M
+      (= boundary total) local
+      (= local total) boundary
+      :else (throw (ex-info "Record the boundary crossing separately from the internal movement"
+                            {:type ::ambiguous-facility :facility facility :measure m})))))
+
+(defn- rule-quantity [m in-eid out-eid fac lines]
+  (if (= :any fac)
+    (measure m in-eid out-eid lines)
+    (let [local (filter #(= fac (:facility %)) lines)]
+      (cond
+        (empty? local) 0M
+        (#{:pieces-in :pieces-out} m)
+        (reduce + 0M (map #(scoped-pieces m in-eid out-eid fac %) (vals (group-by :group lines))))
+        (= :hus-out m)
+        (let [departing (set (keep #(when (and (= out-eid (:location-eid %)) (pos? (:qty %)))
+                                      (:group %)) lines))]
+          (bigdec (count (distinct (keep #(when (and (departing (:group %)) (neg? (:qty %)))
+                                            (:hu-eid %)) local)))))
+        :else (measure m in-eid out-eid local)))))
+
 (defn activities-tx
   "Activity rows for an event about to be recorded. `resolved` are its
    resolved lines; `ev-tempid` the event's tempid in the transaction."
   [db {:keys [id step time]} ev-tempid resolved in-eid out-eid]
-  (let [rs (rules db step)
-        facilities (into #{} (comp (filter :physical?) (map #(location-facility db (:location-eid %)))) resolved)]
+  (let [rs (rules db step)]
     (when (seq rs)
       (for [[[dep unit] lines] (group-by (fn [{[dep unit] :group}] [dep unit]) resolved)
             [basis m fac] rs
-            :when (or (= :any fac) (facilities fac))
-            :let [q (measure m in-eid out-eid lines)]
+            :let [q (rule-quantity m in-eid out-eid fac lines)]
             :when (pos? q)]
         {:kontor.custody.activity/id
          (str (:kontor.partner/external-id (d/entity db dep)) "|" (symbol basis) "|" id "|"

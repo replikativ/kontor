@@ -284,6 +284,13 @@
          [?de :kontor.partner/external-id ?dep]]
        db from to))
 
+(defn- assert-draft-charges
+  "Run in the writer before the draft or its links are inserted."
+  [db charge-ids]
+  (when-let [claimed (some #(when (:kontor.custody.charge/invoice-line (d/entity db %)) %) charge-ids)]
+    (refuse ::charges-changed "A charge already belongs to an invoice. Retry the draft." {:charge claimed}))
+  [])
+
 (defn draft-invoice!
   "A kontor draft invoice for `depositor`'s unbilled charges in billing
    period `period`: one line per (basis, price), every charge linked to its
@@ -315,7 +322,8 @@
             links (mapcat (fn [[_ cs] line]
                             (for [[c] cs] {:db/id c :kontor.custody.charge/invoice-line (:db/id line)}))
                           groups line-tx)
-            report (validation/transact-with-validation conn (into (vec tx) links))]
+            guard [:db.fn/call assert-draft-charges (mapv first charges)]
+            report (validation/transact-with-validation conn (into (into [guard] tx) links))]
         {:invoice-eid (get-in report [:tempids (:db/id inv)])
          :charges (count charges)}))))
 
@@ -354,10 +362,12 @@
                                                      [(< ?t ?to)]
                                                      [?e :kontor.custody.event/step ?s]
                                                      [?e :kontor.custody.event/id ?id]
-                                                     (not [_ :kontor.custody.activity/event ?e])
                                                      (not [_ :kontor.custody.waiver/event ?e])]
                                                    db from to)
-                                  :when (and (steps step) (not (ledger/declared-in-error? db e)))]
+                                  :when (and (steps step) (not (ledger/declared-in-error? db e))
+                                             (some #(nil? (d/entity db [:kontor.custody.activity/id
+                                                                        (:kontor.custody.activity/id %)]))
+                                                   (ledger/expected-activities db e)))]
                               (str id))))
      :storage-gaps (vec (for [t (range (.getTime ^Date (day-start from)) (.getTime ^Date to) day-ms)
                               row (storage-rows db (Date. (long t)))

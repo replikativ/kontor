@@ -11,6 +11,11 @@ incompatible changes are called out explicitly.
 ## [Unreleased]
 
 ### Added
+
+- Third-party warehouses can track customer freight from receipt through
+  release and bill depositors for handling and storage. The
+  [custody guide](modules/custody/README.md) includes the package map and
+  a receipt-to-invoice example.
 - `kontor.resource.identity` exposes the existing source/sink account identities
   and account lookup-ref constructor without loading Datahike or initializing
   accounting validation. `kontor.resource` continues to use those same values;

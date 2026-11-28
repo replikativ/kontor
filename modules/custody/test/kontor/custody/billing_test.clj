@@ -177,7 +177,9 @@
     ;; a receipt recorded before the receiving rule existed
     (d/transact conn [[:db/retractEntity [:kontor.custody.rule/id "receiving|handling/carton-in"]]])
     (let [r (ops/receive! conn {:unit "HB-1" :to lt/a01 :good 30 :time (at 1 9)})]
-      (billing/define-rule! conn {:step :receiving :basis :handling/carton-in :measure :pieces-in})
+      (billing/define-rule! conn {:step :receiving :basis :handling/carton-in :measure :pieces-in :facility "SHED"})
+      (is (empty? (:uncaptured (billing/leakage (d/db conn) {:from nov-1 :to dec-1}))))
+      (billing/define-rule! conn {:step :receiving :basis :handling/carton-in :measure :pieces-in :facility "DC"})
       (is (= [(str (:event-id r))]
              (:uncaptured (billing/leakage (d/db conn) {:from nov-1 :to dec-1}))))
       (is (= ::billing/reason-required (refusal #(billing/waive! conn {:event (:event-id r)}))))
@@ -210,10 +212,22 @@
       (ops/define-hu! conn {:id "P-1" :type :pallet})
       (ops/define-hu! conn {:id "P-2" :type :pallet})
       (ops/receive! conn {:unit "HB-1" :to lt/a01 :good 12 :hu "P-1" :time (at 1 9)})
-      (ops/receive! conn {:unit "HB-1" :to lt/a01 :good 12 :hu "P-2" :time (at 1 9)})
-      (ops/receive! conn {:unit "HB-2" :to ["SHED" "S-01"] :good 5 :time (at 1 9)})
+      (let [receipt #(ops/receive-event (d/db conn) %)
+            mixed (receipt {:unit "HB-1" :to lt/a01 :good 12 :hu "P-2" :time (at 1 9)})
+            shed-lines (mapcat (comp :lines receipt)
+                               [{:unit "HB-1" :to ["SHED" "S-01"] :good 3}
+                                {:unit "HB-2" :to ["SHED" "S-01"] :good 5}])]
+        (ledger/record-event! conn (update mixed :lines into shed-lines)))
+      (billing/define-rule! conn {:step :departing :basis :handling/shed-out :measure :pieces-out
+                                  :facility "SHED"})
+      (let [departure #(lt/move :departing (at 1 12) "HB-1" %1 %2 (ledger/virtual :outside-out))
+            dc (update-in (departure 2 lt/a01) [:lines 0 :position] assoc :hu "P-1")
+            shed (departure 1 ["SHED" "S-01"])]
+        (ledger/record-event! conn (update dc :lines into (:lines shed))))
       (billing/record-storage! conn (at 2 0))
       (is (= #{["D-ACME" :handling/pallet-in 1M] ["D-BETA" :handling/carton-in 5M]
+               ["D-ACME" :handling/carton-out 3M] ["D-ACME" :handling/shed-out 1M]
+               ["D-ACME" :handling/carton-in 3M] ["D-ACME" :storage/carton-day 2M]
                ["D-ACME" :storage/pallet-day 2M] ["D-BETA" :storage/carton-day 5M]}
              (set (d/q '[:find ?dep ?b ?q
                          :where [?a :kontor.custody.activity/basis ?b]
@@ -222,3 +236,27 @@
                          [?d :kontor.partner/external-id ?dep]]
                        (d/db conn))))
           "each pallet receipt is one pallet-in; two pallets stored; Beta's cartons in the shed"))))
+
+(deftest concurrent-drafts-claim-each-charge-once
+  (let [conn (book)
+        ready (java.util.concurrent.CyclicBarrier. 2)
+        submit v/transact-with-validation
+        draft (fn [id]
+                (try (billing/draft-invoice! conn {:depositor "D-ACME" :period "2026-11"
+                                                  :invoice-id id :issue-date dec-1})
+                     (catch Exception e
+                       (if (re-find #"charges-changed" (ex-message e)) :conflict (throw e)))))]
+    (ops/receive! conn {:unit "HB-1" :to lt/a01 :good 2 :time (at 1 9)})
+    (billing/rate! conn {:from nov-1 :to dec-1})
+    ;; Both callers have selected the same charges before either can commit.
+    (let [results (with-redefs [v/transact-with-validation
+                                (fn [c tx]
+                                  (.await ready 30 java.util.concurrent.TimeUnit/SECONDS)
+                                  (submit c tx))]
+                    (mapv deref (mapv #(future (draft %)) ["DRAFT-A" "DRAFT-B"])))
+          db (d/db conn)]
+      (is (= 1 (count (filter map? results))))
+      (is (= 1 (count (filter #{:conflict} results))))
+      (is (= 1 (count (d/q '[:find ?i :where [?i :kontor.invoice/external-id]] db))))
+      (is (= 1 (count (d/q '[:find ?c ?l :where [?c :kontor.custody.charge/invoice-line ?l]] db))))
+      (is (nil? (draft "RETRY"))))))

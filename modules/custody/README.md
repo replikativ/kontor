@@ -4,11 +4,85 @@ The ledger of goods a warehouse **holds for others**: a third-party
 logistics (3PL) warehouse, a customs sufferance or bonded warehouse, a
 container freight station. (ADR-173)
 
-Custody is not ownership. Nothing here is valued and nothing here posts to
-the GL. The warehouse's books see only what it bills and what it owes on a
-claim. That is why this is a module of its own and not a flag on
-`kontor-inventory`, whose `receive!`/`issue!` write valuation layers and GL
-postings.
+Use `kontor.custody` for a depositor’s freight. Receiving it changes the
+warehouse’s custody balances. Billing for handling and storage creates
+warehouse revenue. For stock the warehouse owns, use
+[`kontor.inventory`](../inventory/README.md), which connects physical
+moves to valuation layers and GL postings.
+
+## Package structure
+
+The JVM namespaces ship in the `kontor` artifact. Application code usually
+starts with `ops` for the warehouse floor and `billing` for the billing desk.
+
+| Namespace under `kontor.custody` | Responsibility |
+|---|---|
+| `schema` | Install custody attributes and the inventory facility and bin schema. |
+| `ops` | Define units, bins and orders. Receive, move, allocate, pick, ship and correct freight. Read the unit card. |
+| `ledger` | Record balanced events or atomic batches and query stock by valid time and transaction time. |
+| `status` | Resolve inherited flags and enforce release evidence, holds and bin segregation inside the writer. |
+| `capture` | Measure event lines under the billing rules. The ledger calls it during the stock transaction. |
+| `billing` | Configure rules and rates, measure storage, rate activity, check leakage, draft invoices and accrue revenue. |
+| `clocks` | Calculate storage deadlines and assemble the unclaimed list. |
+| `export` | Produce depositor-scoped snapshots, CSV and EPCIS JSON-LD. |
+
+## Try a receipt and bill for it
+
+Start a REPL from the repository root with `clojure -M`. This example
+uses a fresh in-memory book. For a persistent book, use a Datahike
+connection with the kernel schema installed via `kontor.core/install-schema!`.
+
+```clojure
+(require '[datahike.api :as d]
+         '[kontor.core :as core]
+         '[kontor.partner.schema :as partner]
+         '[kontor.invoice.schema :as invoices]
+         '[kontor.custody.schema :as custody]
+         '[kontor.custody.ledger :as ledger]
+         '[kontor.custody.ops :as ops]
+         '[kontor.custody.billing :as billing])
+
+(def conn (core/create-test-db))
+(partner/install! conn)
+(custody/install! conn)
+(ledger/ensure-virtual-locations! conn)
+(invoices/install! conn)
+
+(d/transact conn [{:kontor.partner/external-id "D-ACME" :kontor.partner/name "Acme Imports"}
+                  {:kontor.facility/code "DC" :kontor.facility/name "Distribution centre"
+                   :kontor.facility/type :warehouse}])
+(ops/define-bin! conn {:facility "DC" :seq-id "DOCK" :type :staging})
+(ops/define-unit! conn {:id "HB-1" :kind :house-bill :depositor "D-ACME"
+                        :declared-pieces 30})
+
+(def november {:from #inst "2026-11-01" :to #inst "2026-12-01"})
+(ops/define-period! conn {:id "2026-11" :start (:from november) :end (:to november)})
+(billing/define-rule! conn {:step :receiving :basis :handling/carton-in
+                            :measure :pieces-in :facility "DC"})
+(billing/define-rate! conn {:basis :handling/carton-in :price 1.50M
+                            :valid-from (:from november)})
+
+;; Keep the scan UUID and timestamp with the device message for retries.
+(def scan {:id (ledger/new-event-id) :time #inst "2026-11-02T09:00:00Z"
+           :unit "HB-1" :to ["DC" "DOCK"] :good 28 :damaged 2 :actor "dock-1"})
+(ops/receive! conn scan)
+(ledger/on-hand (d/db conn) {:group-by [:unit :condition]})
+;; => {{:unit "HB-1", :condition :good} 28M, {:unit "HB-1", :condition :damaged} 2M}
+
+(billing/rate! conn november)
+(billing/leakage (d/db conn) november) ; one charge waiting for an invoice
+(def draft (billing/draft-invoice! conn {:depositor "D-ACME" :period "2026-11"
+                                         :invoice-id "WH-ACME-NOV" :issue-date (:to november)}))
+(:kontor.invoice/total-net (d/entity (d/db conn) (:invoice-eid draft)))
+;; => 45.00M
+```
+
+The draft is ready for review. To post it, configure the book’s chart
+and sales journal and call `kontor.document.invoice/send!` with the
+country posting builder. The [billing test](test/kontor/custody/billing_test.clj)
+shows the Canadian setup, a full month of storage, invoice posting and
+accrual. The [warehouse scenario](test/kontor/custody/scenario_test.clj)
+follows bonded freight through arrival, damage, putaway and partial release.
 
 ## Model
 
@@ -26,15 +100,10 @@ Locations are `kontor-inventory` bins. Goods entering or leaving custody
 move to or from **virtual locations** (`outside-in`, `outside-out`, `loss`,
 `found`, `in-transit`), so every event balances.
 
-## Writing
+## Writing custom events
 
 ```clojure
-(require '[kontor.custody.schema :as custody] '[kontor.custody.ledger :as ledger])
-
-(custody/install! conn)
-(ledger/ensure-virtual-locations! conn)
-
-;; 30 cartons of house bill HB-1 received at the dock
+;; Equivalent low-level receipt for an existing depositor, house bill and bin
 (ledger/record-event! conn
   {:id (ledger/new-event-id) :step :receiving :time #inst "2026-11-02T09:00"
    :actor "dock-1" :refs ["hbl:HB-1"]
@@ -102,8 +171,10 @@ Event → billable activity → rate → charge → invoice a person sends.
   the book (`define-rule!`: step, basis, measure such as `:pieces-in` or
   `:hus-in`, optionally a `:facility`), so a billable step cannot be
   recorded without its billing trace. A rule scoped to a facility applies
-  only to events and stock there: a customs shed bills cartons, a DC
-  pallets, from the same book. An error
+  to the matching physical lines for each depositor and unit, including
+  receipts split across facilities. Give separately priced services distinct
+  bases. Record a boundary crossing separately from an internal move when
+  their combined signed lines would leave its facility ambiguous. An error
   declaration voids the wrong event's activities. `record-storage!` writes
   one row per depositor × unit × basis × day, measured at day end;
   re-running a day after a late fact corrects it.
@@ -114,11 +185,15 @@ Event → billable activity → rate → charge → invoice a person sends.
   back as a delta for a credit or debit memo.
 - **Invoice** (`draft-invoice!`) turns a depositor's unbilled charges for a
   period into a kontor draft invoice, one line per basis and price, with
-  every charge linked to its line. A person sends it with the country's
+  every charge linked to its line. When two callers select the same charges,
+  the first draft commits and the stale transaction fails with
+  `::billing/charges-changed`. Retry against the current book. An empty
+  selection returns `nil`. A person sends it with the country's
   posting builder, e.g. `(kontor.l10n-ca.invoice/posting-builder
   {:ship-to-province :ON})` for HST.
 - **Leakage** (`leakage`): activities with no charge, charges on no
-  invoice, billable events with no activity or waiver, stored days with no
+  invoice, events missing an activity expected by the current rules and
+  carrying no event waiver, stored days with no
   storage row, and voided activities that were already invoiced. `waive!`
   records an explicit decision not to bill.
 - **Accrual** (`accrue-unbilled!`) books rated but unbilled revenue at the
@@ -166,15 +241,10 @@ warehouse: arrival in bond, a tally with damage, putaway, a partial
 release that waits for the gateway message and goes only to the named
 carrier, and an exam hold.
 
-## Status
+## Known limits
 
-Done: steps 1–10 of the prototype plan. Schema, single writer, on-hand,
-status flags and the release gate, segregation, handling units,
-allocations, orders, the unit card, error declarations, counts, closed
-billing periods, ownership transfer, billing from capture to a sent
-invoice, accrual, clocks and exports.
-
-Not yet: tiered rates and per-invoice minimums, declaring a pick in error
-(its allocations would have to reopen), public holidays for the clocks,
-filing the unclaimed list (an authority-report record), real X12 encoding,
-GS1 identifiers in the EPCIS export.
+Billing supports flat rates and free days. Tiered rates and invoice
+minimums remain open. A pick that closes allocations cannot yet be
+declared in error. The clocks use weekdays only. The unclaimed list,
+stock snapshot and EPCIS export still require an external integration
+for filing, X12 encoding and GS1 identifiers respectively.

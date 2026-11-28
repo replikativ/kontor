@@ -135,10 +135,12 @@
         item-e  (when item (eid! db [:kontor.custody.item/key (str depositor "|" item)] "item"))
         hu-e    (when hu (eid! db [:kontor.custody.hu/id hu] "handling unit"))
         loc-e   (or (when (vector? location) (location-eid db location))
-                    (refuse ::unknown-reference "Unknown location" {:location location}))]
+                    (refuse ::unknown-reference "Unknown location" {:location location}))
+        physical? (not (virtual-location? db loc-e))]
     {:key k
      :eid (:db/id (d/entity db [:kontor.custody.position/key k]))
-     :physical? (not (virtual-location? db loc-e))
+     :physical? physical?
+     :facility (when physical? (first location))
      :location-eid loc-e
      :unit-eid unit-e
      :hu-eid hu-e
@@ -374,6 +376,31 @@
          [?d :kontor.custody.event/corrects ?e]
          [?d :kontor.custody.event/step :error-declaration]]
        db e))
+
+(defn expected-activities
+  "Activity rows the current handling rules imply for a recorded event."
+  [db eid]
+  (let [event (d/entity db eid)
+        lines (for [line (:kontor.custody.line/_event event)
+                    :let [pos (:kontor.custody.line/position line)
+                          loc (:kontor.custody.position/location pos)
+                          facility (:kontor.facility-location/facility loc)
+                          physical? (not= :virtual (:kontor.facility/type facility))]]
+                {:group [(get-in pos [:kontor.custody.position/depositor :db/id])
+                         (get-in pos [:kontor.custody.position/unit :db/id])
+                         (get-in pos [:kontor.custody.position/item :db/id])
+                         (:kontor.custody.position/lot pos)]
+                 :location-eid (:db/id loc)
+                 :physical? physical?
+                 :facility (when physical? (:kontor.facility/code facility))
+                 :hu-eid (get-in pos [:kontor.custody.position/hu :db/id])
+                 :qty (:kontor.custody.line/qty line)})]
+    (capture/activities-tx db {:id (:kontor.custody.event/id event)
+                               :step (:kontor.custody.event/step event)
+                               :time (:kontor.custody.event/time event)}
+                           eid lines
+                           (location-eid db (virtual :outside-in))
+                           (location-eid db (virtual :outside-out)))))
 
 (defn- error-declaration-lines
   "EPCIS error declaration: event `corrects` should never have been
