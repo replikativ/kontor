@@ -69,6 +69,15 @@
                         fully open, and
                         `kontor.banking.reconciliation/ar-tie-out`
                         reports the whole invoice as drift (ADR-124).
+     :due-date        — #inst                       (optional)
+                        When the receivable or payable this entry opens is
+                        due. Aging reads it; without it the entry counts as
+                        due on its effective date.
+     :settles-tax     — keyword                     (optional)
+                        `:kontor.transaction/settles-tax` — this entry pays
+                        (or is refunded) a tax liability, e.g.
+                        `:ca/gst-hst`. Without it a return counts the
+                        payment as tax collected or withheld negatively.
      :entity          — entity ref (ADR-031)        (optional)
                         Stamped on every posting as :kontor.posting/entity;
                         required for per-entity trial-balance / BS /
@@ -678,6 +687,10 @@
                        (and override? tag)       (assoc :period-tag tag)
                        (and override? (nil? tag)) (dissoc :period-tag)))
                    ps))}
+          ;; a reversed remittance is still no supply: unmarked, the return
+          ;; would count the reversal as tax collected
+          (when-let [tax (:kontor.transaction/settles-tax (d/entity db orig))]
+            {:settles-tax tax})
           (when external-id {:external-id external-id})))
         orig))))
 

@@ -11,6 +11,7 @@
    Finance return shapes."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [kontor.book :as book]
             [kontor.core :as core]
             [kontor.l10n-ca.chart :as chart]
             [kontor.l10n-ca.gst-hst :as gst]
@@ -339,6 +340,31 @@
           r (gst/compute-return conn {:from jan-1 :to feb-1})]
       (is (= :nil-return (:kontor.return/outcome r)))
       (is (money/equiv? (money/money "0.00" :CAD) (:kontor.return/net-tax r))))))
+
+(deftest paying-one-quarter-leaves-the-next-one-s-return
+  (let [conn (bootstrap)
+        pay! (fn [date opts]
+               (get (:tempids
+                     (book/pay! conn (merge {:journal "INV"
+                                             :debit-account "Liabilities:GST-HST-Collected"
+                                             :credit-account "Assets:Bank:CAD"
+                                             :amount 130 :commodity :CAD :effective-date date}
+                                            opts)))
+                    -1))
+        q2 #(gst/compute-return conn {:year 2026 :quarter 2})
+        net #(:amount (:kontor.return/net-tax %))]
+    (post-on-hst-sale! conn "INV-1" jan-15 1000)
+    (post-on-hst-sale! conn "INV-2" #inst "2026-05-15T00:00:00Z" 1000)
+    (let [t (pay! #inst "2026-04-30T00:00:00Z" {:settles-tax :ca/gst-hst})]
+      (is (= 130.00M (net (q2))) "Q1's payment is not negative tax collected in Q2")
+      (is (= [] (:kontor.return/to-review (q2))))
+      (testing "nor is its reversal positive tax collected"
+        (book/reverse! conn {:transaction t :reversal-date #inst "2026-05-02T00:00:00Z"})
+        (is (= 130.00M (net (q2))))))
+    (testing "a payment nobody marked is still netted, and named for review"
+      (let [t (pay! #inst "2026-05-03T00:00:00Z" {})]
+        (is (zero? (.signum ^java.math.BigDecimal (net (q2)))))
+        (is (= [t] (:kontor.return/to-review (q2))))))))
 
 (deftest transcription-sheet-renders
   (testing "Transcription sheet contains form, period, every line, and outcome."

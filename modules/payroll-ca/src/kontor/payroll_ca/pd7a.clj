@@ -28,7 +28,8 @@
    - DOES NOT assign the remitter type (consumer-configured)."
   (:require [clojure.string :as str]
             [datahike.api :as d]
-            [kontor.money :as money])
+            [kontor.money :as money]
+            [kontor.reporting.report :as report])
   (:import [java.math BigDecimal]
            [java.time LocalDate]))
 
@@ -74,6 +75,13 @@
   ^LocalDate [^java.util.Date d]
   (-> d .toInstant (.atZone java.time.ZoneOffset/UTC) .toLocalDate))
 
+(defn last-day
+  "The last day of a half-open period, from its EXCLUSIVE end: 1 June → 31
+   May. A due date counts from it; counted from the exclusive end it lands
+   one period late."
+  ^java.util.Date [^java.util.Date exclusive-end]
+  (inst-of (ld-of (java.util.Date. (dec (.getTime exclusive-end))))))
+
 (defn- next-business-day-offset
   "Naive business-day offset — skips Sat/Sun, ignores statutory
    holidays. Per.4 #11 the proper holiday-aware version
@@ -110,10 +118,10 @@
       :quarterly
       (let [month (.getMonthValue ld)
             quarter (cond (<= month 3) 1 (<= month 6) 2 (<= month 9) 3 :else 4)
-            quarter-end-month (* quarter 3)
-            quarter-end-year (.getYear ld)
-            due (LocalDate/of quarter-end-year (mod (inc quarter-end-month) 13)
-                              (:due-day schedule))]
+            ;; the month after the quarter; Q4's is January of the next year
+            due (-> (LocalDate/of (.getYear ld) (int (* quarter 3)) 1)
+                    (.plusMonths 1)
+                    (.withDayOfMonth (:due-day schedule)))]
         (inst-of due))
       :regular
       (let [next-month (.plusMonths ld 1)
@@ -137,22 +145,8 @@
   ^BigDecimal [^BigDecimal a ^BigDecimal b]
   (.add a b))
 
-(defn sum-postings-by-tag
-  "Sum the absolute amount of postings against accounts carrying any
-   of the named tag, optionally filtered by an RP routing tag and a
-   posting date range. Returns BigDecimal (positive = liability
-   owed).
-
-   Convention: liability accounts have credit balance → negative
-   posting amounts. We sum the credits as positive numbers (the
-   employer's view of 'what we owe').
-
-   Implementation note (kontor.posting + datalog set-semantics):
-   `:find (sum ?amount)` over a single var collapses duplicate values
-   in the relation. We fetch `[?p ?amount]` tuples (distinct by entity
-   id), then sum in Clojure — guaranteed correct even when two
-   independent postings happen to carry the same numeric amount
-   (employee CPP + employer-side CPP-payable mirror, etc.)."
+(defn- postings-by-tag
+  "`[posting amount]` of the entries [[sum-postings-by-tag]] counts."
   [db {:keys [tag rp-account-tag period-start period-end]}]
   (let [q '[:find ?p ?amount
             :in $ ?tag ?start ?end
@@ -164,7 +158,8 @@
             [?p :kontor.posting/transaction ?tx]
             [?tx :kontor.transaction/effective-date ?ed]
             [(.before ^java.util.Date ?ed ?end)]
-            [(.after ^java.util.Date ?ed ?start)]]
+            (not [(.before ^java.util.Date ?ed ?start)])
+            (not [?tx :kontor.transaction/settles-tax _])]
         q-with-rp '[:find ?p ?amount
                     :in $ ?tag ?rp ?start ?end
                     :where
@@ -177,14 +172,43 @@
                     [?p :kontor.posting/transaction ?tx]
                     [?tx :kontor.transaction/effective-date ?ed]
                     [(.before ^java.util.Date ?ed ?end)]
-                    [(.after ^java.util.Date ?ed ?start)]]
-        rows (if (and rp-account-tag (not (str/blank? rp-account-tag)))
-               (d/q q-with-rp db (name tag) rp-account-tag period-start period-end)
-               (d/q q db (name tag) period-start period-end))
-        total (reduce (fn [^BigDecimal a [_ ^BigDecimal v]]
-                        (.add a v))
-                      0M rows)]
-    (.abs ^BigDecimal total)))
+                    (not [(.before ^java.util.Date ?ed ?start)])
+                    (not [?tx :kontor.transaction/settles-tax _])]]
+    (if (and rp-account-tag (not (str/blank? rp-account-tag)))
+      (d/q q-with-rp db (name tag) rp-account-tag period-start period-end)
+      (d/q q db (name tag) period-start period-end))))
+
+(defn sum-postings-by-tag
+  "What was withheld or accrued on accounts carrying the named tag in the
+   half-open period [`period-start`, `period-end`), optionally filtered by
+   an RP routing tag. Returns BigDecimal: positive = owed, negative = a
+   credit (reversed payroll exceeding what the period accrued).
+
+   Convention: liability accounts have credit balance → negative
+   posting amounts, negated here (the employer's view of 'what we owe').
+
+   An entry marked `:kontor.transaction/settles-tax` pays the liability and
+   accrues none, so it does not count: remitting May's withholdings in June
+   leaves June's own unchanged.
+
+   Implementation note (kontor.posting + datalog set-semantics):
+   `:find (sum ?amount)` over a single var collapses duplicate values
+   in the relation. We fetch `[?p ?amount]` tuples (distinct by entity
+   id), then sum in Clojure — guaranteed correct even when two
+   independent postings happen to carry the same numeric amount
+   (employee CPP + employer-side CPP-payable mirror, etc.)."
+  [db opts]
+  (.negate ^BigDecimal
+           (reduce (fn [^BigDecimal a [_ ^BigDecimal v]] (.add a v))
+                   0M (postings-by-tag db opts))))
+
+(defn unmarked-remittances
+  "Entries lowering what `tags` accrued in the period that look like payments
+   to the authority: mark them `:settles-tax` and they stop counting. See
+   `kontor.reporting.report/unmarked-tax-payments`."
+  [db tags opts]
+  (report/unmarked-tax-payments
+   db (mapcat #(map first (postings-by-tag db (assoc opts :tag %))) tags)))
 
 (defn pd7a-period-due
   "Compute the three statutory CRA payables owed for a remittance
@@ -207,6 +231,7 @@
      {:itx Money :cpp Money :ei Money :total Money
       :period-start :period-end
       :remitter-type :due-date (Date or nil)
+      :to-review [tx …]   see [[unmarked-remittances]]
       :rp-account-tag}"
   [conn {:keys [period-start period-end rp-account-tag
                 remitter-type as-of-tx as-of-valid]}]
@@ -235,7 +260,10 @@
      :period-start period-start
      :period-end period-end
      :remitter-type remitter-type
-     :due-date (when remitter-type (next-due-date remitter-type period-end))
+     :due-date (when remitter-type (next-due-date remitter-type (last-day period-end)))
+     :to-review (unmarked-remittances db [:ca-payroll-itx :ca-payroll-cpp :ca-payroll-ei]
+                                      {:rp-account-tag rp-account-tag
+                                       :period-start period-start :period-end period-end})
      :rp-account-tag rp-account-tag}))
 
 ;; ============================================================================

@@ -835,6 +835,9 @@
                               or silently skipping it — the same
                               DEFER-don't-corrupt stance as
                               `ar-or-ap-account`.
+     :settles-tax           — names the tax this bank line remits or
+                              refunds (`:kontor.transaction/settles-tax`),
+                              when the contra is a tax account
      :skip-subledger?       — escape hatch for a caller that maintains the
                               subledger itself. Leaves the two views
                               disagreeing; use only with a plan."
@@ -856,7 +859,7 @@
    string `\"pay-tx-p0\"` so datahike resolves it consistently in
    the one commit."
   [db bank-line-eid match journal-eid
-   {:keys [ar-codes ap-codes external-id-prefix contra-account]
+   {:keys [ar-codes ap-codes external-id-prefix contra-account settles-tax]
     :or {ar-codes #{"1200"} ap-codes #{"3300"}
          external-id-prefix "PAY-"}
     :as opts}]
@@ -903,7 +906,9 @@
                    :kontor.transaction/posted-at      date}
             (and (= :settle (:kind match))
                  (seq (:transactions match)))
-            (assoc :kontor.transaction/settles (vec (:transactions match))))
+            (assoc :kontor.transaction/settles (vec (:transactions match)))
+            settles-tax
+            (assoc :kontor.transaction/settles-tax settles-tax))
           ;; Bank-side leg FIRST → gets tempid "pay-tx-p0".
           :postings
           [{:kontor.posting/account bank-acct

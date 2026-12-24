@@ -4,7 +4,9 @@
    matched twice."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [kontor.banking.payment-application :as papp]
             [kontor.banking.reconciliation :as recon]
+            [kontor.book :as book]
             [kontor.invoice-number-test :as fixture]
             [kontor.settlement :as st]))
 
@@ -14,7 +16,7 @@
     (d/branch! conn (:branch cfg) b)
     (d/connect (assoc cfg :branch b))))
 
-(defn- book []
+(defn- fresh-book []
   (let [conn (#'fixture/bootstrap true)]
     (d/transact conn [{:kontor.journal/code "BANK" :kontor.journal/name "Bank"
                        :kontor.journal/type :bank :kontor.journal/active true}])
@@ -43,7 +45,7 @@
   (= :paid (:kontor.invoice/status (d/entity db [:kontor.invoice/external-id ext]))))
 
 (deftest a-world-s-match-of-a-parent-invoice-is-replayed
-  (let [conn (book)
+  (let [conn (fresh-book)
         inv (#'fixture/create-and-send! conn "p-inv-1" #inst "2025-03-01T00:00:00Z")
         gross (:kontor.invoice/total-gross inv)
         base (d/db conn)
@@ -67,7 +69,7 @@
                              (d/db conn)))))))))
 
 (deftest a-world-can-invoice-and-be-paid
-  (let [conn (book)
+  (let [conn (fresh-book)
         base (d/db conn)
         w (world-of conn)
         inv (#'fixture/create-and-send! w "w-inv-1" #inst "2025-03-01T00:00:00Z")
@@ -79,7 +81,7 @@
       (is (= "RE/2025/0001" (:kontor.invoice/number (d/entity db [:kontor.invoice/external-id "w-inv-1"])))))))
 
 (deftest a-bank-line-is-never-matched-twice
-  (let [conn (book)
+  (let [conn (fresh-book)
         inv (#'fixture/create-and-send! conn "p-inv-2" #inst "2025-03-01T00:00:00Z")
         gross (:kontor.invoice/total-gross inv)
         line (import! conn gross #inst "2025-03-20T00:00:00Z" "payment p-inv-2")
@@ -97,3 +99,40 @@
         (is (= :reconciliation/already-matched
                (try (st/stamp! conn [m]) nil
                     (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))))
+
+(deftest a-payment-allocated-by-hand-is-refused
+  (testing "a further part-payment changes no status, so only its allocation
+            row says which invoice it paid: dropped, the parent shows the
+            invoice open by more than the world did"
+    (let [conn (fresh-book)
+          inv (#'fixture/create-and-send! conn "p-inv-3" #inst "2025-03-01T00:00:00Z")
+          {receivable :bank :keys [eur actor]} (ids (d/db conn))
+          allocate! (fn [c]
+                      (let [r (book/receive! c {:journal "BANK"
+                                                :debit-account (d/q '[:find ?a . :where [?a :kontor.account/code "1800"]] (d/db c))
+                                                :credit-account receivable
+                                                :amount 10M :commodity eur
+                                                :effective-date #inst "2025-03-20T00:00:00Z"})]
+                        (papp/apply-payment! c {:payment (get (:tempids r) -1) :invoice (:db/id inv)
+                                                :amount 10M :commodity eur :applied-by-uid actor
+                                                :applied-at #inst "2025-03-20T00:00:00Z"})))
+          _ (allocate! conn)
+          base (d/db conn)
+          w (world-of conn)]
+      (allocate! w)
+      (is (= ::st/unsupported
+             (try (st/extract base (d/db w)) nil
+                  (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))))))
+
+(deftest a-tax-payment-matched-from-the-bank-keeps-its-mark
+  (let [conn (fresh-book)
+        base (d/db conn)
+        w (world-of conn)
+        line (import! w -190M #inst "2025-04-10T00:00:00Z" "Finanzamt")
+        {:keys [journal]} (ids (d/db w))
+        vat (d/q '[:find ?a . :where [?a :kontor.account/code "3806"]] (d/db w))]
+    (recon/commit-match! w line {:kind :categorize :contra-account vat} journal
+                         {:settles-tax :de/ust})
+    (st/stamp! conn (st/extract base (d/db w)))
+    (is (= [:de/ust] (d/q '[:find [?tax ...] :where [_ :kontor.transaction/settles-tax ?tax]]
+                          (d/db conn))))))

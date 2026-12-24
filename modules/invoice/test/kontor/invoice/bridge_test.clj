@@ -297,6 +297,21 @@
       (testing "one product line (credit revenue) + one AR (debit)"
         (is (= 2 (count postings)))))))
 
+(deftest posting-keeps-the-due-date
+  (minimal-order!)
+  (seed-accounts!)
+  (seed-gl-defaults!)
+  (seed-journal!)
+  (inv/make-invoice-from-order! *conn* "ORD-1" {:external-id "INV-DUE-1"})
+  (d/transact *conn* [[:db/add [:kontor.invoice/external-id "INV-DUE-1"]
+                       :kontor.invoice/due-date #inst "2026-06-09"]])
+  (let [{:keys [transaction-eid]}
+        (inv/post-to-ledger! *conn* "INV-DUE-1"
+                             {:posted-at #inst "2026-05-10"
+                              :journal-ref [:kontor.journal/code "SALES"]})]
+    (is (= #inst "2026-06-09"
+           (:kontor.transaction/due-date (d/entity (d/db *conn*) transaction-eid))))))
+
 (deftest post-to-ledger-rejects-already-posted-invoice
   (let [_ (minimal-order!)
         _ (seed-accounts!)

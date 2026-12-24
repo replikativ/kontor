@@ -42,7 +42,8 @@
    PDF fillable for the GST34-2 paper form is a separate module
    (`pdf.clj`); transmission via GIFT (.tax file) is cert-gated and
    deferred to Phase 4-CA-cert."
-  (:require [kontor.money :as money]
+  (:require [datahike.api :as d]
+            [kontor.money :as money]
             [kontor.reporting.report :as report])
   (:import [java.time LocalDate ZoneOffset]
            [java.util Date]))
@@ -128,7 +129,11 @@
       :kontor.return/lines    {:101 Money :103 Money ... :115 Money}
       :kontor.return/net-tax  Money       ; line 109
       :kontor.return/balance  Money       ; line 113A (signed)
-      :kontor.return/outcome  :payment | :refund | :nil-return}"
+      :kontor.return/outcome  :payment | :refund | :nil-return
+      :kontor.return/to-review [tx …]}  ; entries lowering line 103 that look
+                                        ; like payments to the CRA. Mark such
+                                        ; an entry `:settles-tax :ca/gst-hst`
+                                        ; and it stays out of the return."
   [conn {:keys [from to year quarter
                 line-104 line-107 line-110 line-111
                 line-205 line-405]
@@ -180,7 +185,11 @@
      :kontor.return/outcome (cond
                        (neg? sign) :refund
                        (pos? sign) :payment
-                       :else       :nil-return)}))
+                       :else       :nil-return)
+     :kontor.return/to-review
+     (report/unmarked-tax-payments
+      (d/db conn)
+      (:line/postings (first (filter #(= "103" (:line/code %)) (:report/lines r)))))}))
 
 ;; ============================================================================
 ;; Transcription sheet (NETFILE web-form entry helper)
