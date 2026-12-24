@@ -3,6 +3,7 @@
    date computation per remitter type."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [kontor.book :as book]
             [kontor.core :as core]
             [kontor.l10n-ca.chart :as ca-chart]
             [kontor.money :as money]
@@ -126,7 +127,53 @@
       (testing "Total = ITX + CPP + EI"
         (is (= 2461.80M (:amount (:total summary)))))
       (testing "Due date computed from remitter-type"
-        (is (some? (:due-date summary)))))))
+        (is (= #inst "2026-06-15" (:due-date summary)))))))
+
+(deftest quarterly-remitter-due-dates
+  (testing "15th of the month after the quarter; Q4's is in January"
+    (is (= [#inst "2026-04-15" #inst "2026-07-15" #inst "2026-10-15" #inst "2027-01-15"]
+           (map #(pd7a/next-due-date :quarterly %)
+                [#inst "2026-03-31" #inst "2026-06-30" #inst "2026-09-30" #inst "2026-12-31"])))))
+
+(defn- remit!
+  "Pay `itx-amount` of withheld income tax from the bank."
+  [conn date itx-amount marked?]
+  (get (:tempids
+        (book/pay! conn (cond-> {:journal [:kontor.journal/code "PAY-CA"]
+                                 :debit-account "Liabilities:Payroll:CRA-Income-Tax"
+                                 :credit-account "Assets:Bank:CAD"
+                                 :amount itx-amount :commodity :CAD :effective-date date}
+                          marked? (assoc :settles-tax :ca/payroll))))
+       -1))
+
+(defn- june [conn]
+  (pd7a/pd7a-period-due conn {:period-start #inst "2026-06-01"
+                              :period-end #inst "2026-07-01"
+                              :remitter-type :regular}))
+
+(deftest a-period-counts-its-first-day-and-not-its-end
+  (let [conn (bootstrap-db)]
+    (post-payroll-tx! conn {:effective-date #inst "2026-06-01"
+                            :itx-amount 100M :cpp-amount 10M :ei-amount 1M})
+    (post-payroll-tx! conn {:effective-date #inst "2026-07-01"
+                            :itx-amount 900M :cpp-amount 90M :ei-amount 9M})
+    (is (= 111M (:amount (:total (june conn)))))))
+
+(deftest paying-one-period-leaves-the-next-one-s-debt
+  (doseq [marked? [true false]]
+    (let [conn (bootstrap-db)]
+      (post-payroll-tx! conn {:effective-date #inst "2026-05-10"
+                              :itx-amount 850M :cpp-amount 0M :ei-amount 0M})
+      (post-payroll-tx! conn {:effective-date #inst "2026-06-10"
+                              :itx-amount 850M :cpp-amount 0M :ei-amount 0M})
+      (let [payment (remit! conn #inst "2026-06-15" 850M marked?)
+            {:keys [itx to-review]} (june conn)]
+        (if marked?
+          (do (is (= 850M (:amount itx)))
+              (is (empty? to-review)))
+          (testing "unmarked, the payment is netted — and named"
+            (is (= 0M (:amount itx)))
+            (is (= [payment] to-review))))))))
 
 (deftest pd7a-rp-routing-filters-postings
   (let [conn (bootstrap-db)]

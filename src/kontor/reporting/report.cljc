@@ -120,6 +120,12 @@
         tx-state (some-> (-> pulled :kontor.posting/transaction :db/id)
                          (#(d/pull db [:kontor.transaction/state] %))
                          :kontor.transaction/state)
+        ;; guarded like the analytic attributes above: a book whose schema
+        ;; predates the marker has no marked entry
+        settles-tax (when (analytic/attr-installed? db :kontor.transaction/settles-tax)
+                      (some-> (-> pulled :kontor.posting/transaction :db/id)
+                              (#(d/pull db [:kontor.transaction/settles-tax] %))
+                              :kontor.transaction/settles-tax))
         account (:kontor.posting/account pulled)
         vf (d/q '[:find ?vf .
                   :in $ ?p
@@ -163,6 +169,7 @@
     (assoc pulled
            :valid-from vf
            :tx-state tx-state
+           :settles-tax settles-tax
            :analytics analytics
            :commodity-symbol (balance/resolve-commodity-symbol db (:kontor.posting/commodity pulled))
            :ledger-eid (:db/id (:kontor.posting/ledger pulled))
@@ -431,11 +438,14 @@
                 sign commodity {:strict-commodity? strict-commodity?}))
 
 (defmethod run-engine :tax-tags
+  ;; An entry marked `:kontor.transaction/settles-tax` moves the tagged
+  ;; accounts by paying the tax, not by collecting it: no return line.
   [postings {:keys [tags sign commodity strict-commodity?]
              :or {sign :raw commodity :EUR}} _opts]
   (let [tag-set (set tags)]
     (sum-postings (filter (fn [p]
-                            (seq (clojure.set/intersection tag-set (:all-tags p))))
+                            (and (nil? (:settles-tax p))
+                                 (seq (clojure.set/intersection tag-set (:all-tags p)))))
                           postings)
                   sign commodity {:strict-commodity? strict-commodity?})))
 
@@ -474,6 +484,35 @@
                   {:type :report/unknown-engine
                    :expression expression
                    :supported (-> (methods run-engine) keys set)})))
+
+;; ============================================================================
+;; Tax payments nobody marked
+;; ============================================================================
+
+(defn unmarked-tax-payments
+  "Transactions among those of `posting-eids` (the postings behind a tax
+   liability line) that REDUCE the liability although they correct no supply:
+   a debit in an entry that neither reverses another nor touches an income or
+   expense account. Usually a remittance booked without
+   `:kontor.transaction/settles-tax`, which the line then nets away. Reported
+   for review, not excluded: a refund of tax alone looks the same."
+  [db posting-eids]
+  (->> posting-eids
+       (map #(d/pull db [:kontor.posting/amount {:kontor.posting/transaction [:db/id :kontor.transaction/reverses]}] %))
+       (filter #(money/amount-positive? (:kontor.posting/amount %)))
+       (map :kontor.posting/transaction)
+       (remove :kontor.transaction/reverses)
+       (map :db/id)
+       distinct
+       (remove (fn [t]
+                 (some #{:income :expense}
+                       (d/q '[:find [?type ...] :in $ ?t
+                              :where [?p :kontor.posting/transaction ?t]
+                              [?p :kontor.posting/account ?a]
+                              [?a :kontor.account/type ?type]]
+                            db t))))
+       sort
+       vec))
 
 ;; ============================================================================
 ;; Top-level: compute-report

@@ -2924,6 +2924,21 @@
                      Cardinality many because one bank deposit can
                      settle multiple invoices for the same partner."}
 
+   {:db/ident       :kontor.transaction/settles-tax
+    :db/valueType   :db.type/keyword
+    :db/cardinality :db.cardinality/one
+    :db/index       true
+    :db/doc         "Marks an entry that SETTLES a tax liability — a
+                     remittance, a refund received, a transfer to a
+                     clearing account — and names the tax
+                     (:ca/gst-hst, :ca/payroll, :de/ust). It moves the
+                     tagged tax accounts without collecting or paying
+                     any tax on a supply, so returns leave it out:
+                     otherwise paying Q1's GST in Q2 reads as Q2 having
+                     collected that much less. Cannot be inferred from
+                     the legs: a debit of input tax against bank is
+                     import GST paid at the border."}
+
    {:db/ident       :kontor.transaction/payment-term
     :db/valueType   :db.type/ref
     :db/cardinality :db.cardinality/one

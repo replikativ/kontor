@@ -192,7 +192,7 @@
    `:vt-to` are forwarded to `post-transaction-tx-data` by `post-opts`)."
   #{:debit-account :credit-account :amount :commodity :journal
     :effective-date :narration :partner :external-id :entity :ledger
-    :postings :settles :period-tag
+    :postings :settles :period-tag :due-date :settles-tax
     :journal-type :journal-code-hint :posted-at :vt-from :vt-to
     ;; ADR-150. This set is STRICT — it throws on anything it does not name —
     ;; so an actor could not be threaded through the facade CLAUDE.md calls
@@ -285,7 +285,7 @@
    than its counter-leg is almost always a mistake."
   [{:keys [debit-account credit-account amount commodity journal
            effective-date narration partner external-id entity ledger postings
-           period-tag settles]
+           period-tag settles due-date settles-tax]
     :as   opts}]
   (check-keys! opts entry-option-keys "option")
   (doseq [p postings] (check-keys! p posting-option-keys "posting key"))
@@ -334,6 +334,8 @@
                     narration     (assoc :kontor.transaction/narration narration)
                     partner       (assoc :kontor.transaction/partner partner)
                     external-id   (assoc :kontor.transaction/external-id external-id)
+                    due-date      (assoc :kontor.transaction/due-date due-date)
+                    settles-tax   (assoc :kontor.transaction/settles-tax settles-tax)
                     (seq settles) (assoc :kontor.transaction/settles (vec settles)))
      :postings    ps}))
 

@@ -109,7 +109,9 @@
 
 (defn next-due-date
   "Compute the next remittance due date given a remitter type + period
-   end date. Returns a java.util.Date."
+   end date. Returns a java.util.Date.
+
+   `period-end` is the inclusive last day of the period."
   [remitter-type ^java.util.Date period-end]
   (let [schedule (get remitter-schedules remitter-type)
         _ (when-not schedule
@@ -160,7 +162,7 @@
    Returns:
      {:qc-itx Money :qpp Money :qpip Money :fss Money :total Money
       :period-start :period-end
-      :remitter-type :due-date :rp-account-tag}"
+      :remitter-type :due-date :to-review :rp-account-tag}"
   [conn {:keys [period-start period-end rp-account-tag
                 remitter-type as-of-tx as-of-valid]}]
   (when-not period-start (throw (ex-info ":period-start required" {})))
@@ -189,7 +191,11 @@
      :period-start period-start
      :period-end period-end
      :remitter-type remitter-type
-     :due-date (when remitter-type (next-due-date remitter-type period-end))
+     :due-date (when remitter-type (next-due-date remitter-type (pd7a/last-day period-end)))
+     :to-review (pd7a/unmarked-remittances
+                 db [:ca-payroll-qc-itx :ca-payroll-qpp :ca-payroll-qpip :ca-payroll-fss]
+                 {:rp-account-tag rp-account-tag
+                  :period-start period-start :period-end period-end})
      :rp-account-tag rp-account-tag}))
 
 ;; ============================================================================

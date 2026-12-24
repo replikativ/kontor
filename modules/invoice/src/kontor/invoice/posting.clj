@@ -16,6 +16,7 @@
    invariants are all enforced."
   (:require [datahike.api :as d]
             [kontor.bitemporal :as kbt]
+            [kontor.document.invoice :as invoice]
             [kontor.reporting.ledger :as ledger]
             [kontor.compliance.period :as period]
             [kontor.posting :as posting]
@@ -228,11 +229,13 @@
                                 :kontor.posting/partner partner-eid}
                          entity-eid (assoc :kontor.posting/entity entity-eid)
                          ledger-eid (assoc :kontor.posting/ledger ledger-eid))]
-    {:transaction (cond-> {:kontor.transaction/journal journal-ref
+    {:transaction (cond-> (assoc
+                           (invoice/payment-terms invoice)
+                           :kontor.transaction/journal journal-ref
                            :kontor.transaction/effective-date posted-at
                            :kontor.transaction/state :posted
                            :kontor.transaction/posted-at posted-at
-                           :kontor.transaction/external-id (:kontor.invoice/external-id invoice)}
+                           :kontor.transaction/external-id (:kontor.invoice/external-id invoice))
                     partner-eid (assoc :kontor.transaction/partner partner-eid))
      :postings (conj line-postings contra-posting)}))
 

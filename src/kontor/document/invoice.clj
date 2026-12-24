@@ -163,6 +163,19 @@
 ;; send!
 ;; ============================================================================
 
+(defn payment-terms
+  "What an invoice (pulled map) agreed about when it is paid, as the
+   attributes of the entry that posts it. Aging, collections and FIFO
+   allocation read the due date from the entry; without it an invoice counts
+   as due the day it is issued."
+  [invoice]
+  (let [{:kontor.invoice/keys [due-date discount-deadline payment-term]} invoice
+        term (if (map? payment-term) (:db/id payment-term) payment-term)]
+    (cond-> {}
+      due-date          (assoc :kontor.transaction/due-date due-date)
+      discount-deadline (assoc :kontor.transaction/discount-deadline discount-deadline)
+      term              (assoc :kontor.transaction/payment-term term))))
+
 (defn send-tx-data
   "Pure tx-data builder for `send!` (ADR-068). Composes the posting
    tx-data + the invoice update + the status-history row into ONE
@@ -183,6 +196,8 @@
                      :kontor.invoice/issue-date :kontor.invoice/currency
                      :kontor.invoice/total-net :kontor.invoice/total-vat :kontor.invoice/total-gross
                      :kontor.invoice/buyer-reference
+                     :kontor.invoice/due-date :kontor.invoice/discount-deadline
+                     :kontor.invoice/payment-term
                      {:kontor.invoice/seller [:db/id :kontor.partner/external-id :kontor.partner/name
                                               :kontor.partner/tax-id]}
                      {:kontor.invoice/buyer  [:db/id :kontor.partner/external-id :kontor.partner/name
@@ -203,7 +218,8 @@
                        :status (:kontor.invoice/status inv)})))
     (let [now (or changed-at (Date.))
           ;; Country module supplies the posting tx-data.
-          tx-input (posting-builder db inv)
+          tx-input (update (posting-builder db inv) :transaction
+                           #(merge (payment-terms inv) %))
           tx (posting/build-transaction tx-input)
           ;; `build-transaction` uses -1 for the transaction tempid.
           tx-tempid -1

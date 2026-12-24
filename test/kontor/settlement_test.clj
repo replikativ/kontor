@@ -5,6 +5,7 @@
    replayed is refused instead of carried over as datoms."
   (:require [clojure.test :refer [deftest is testing]]
             [datahike.api :as d]
+            [kontor.actor :as actor]
             [kontor.book :as book]
             [kontor.compliance.period :as period]
             [kontor.core :as core]
@@ -210,3 +211,47 @@
     (is (= ::st/unsupported
            (try (st/extract base (d/db w)) nil
                 (catch clojure.lang.ExceptionInfo e (:type (ex-data e))))))))
+
+(defn- refusal [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e (:type (ex-data e)))))
+
+(deftest what-a-world-deleted-is-refused
+  (let [conn (fresh-book)
+        t (get (:tempids (sell! conn 100 #inst "2026-03-01" {:due-date #inst "2026-03-31"})) -1)
+        _ (d/transact conn [{:kontor.partner/external-id "OLD" :kontor.partner/name "Old GmbH"}])
+        base (d/db conn)
+        after (fn [tx]
+                (let [w (world-of conn)]
+                  (d/transact w tx)
+                  (refusal #(st/extract base (d/db w)))))]
+    (is (= ::st/unsupported (after [[:db/retract t :kontor.transaction/due-date #inst "2026-03-31"]])))
+    (is (= ::st/unsupported (after [[:db/retractEntity [:kontor.partner/external-id "OLD"]]])))
+    (testing "a world that only added deletes nothing"
+      (is (nil? (after [{:kontor.partner/external-id "NEW" :kontor.partner/name "New GmbH"}]))))))
+
+(deftest an-entry-keeps-its-terms-and-its-tax-mark
+  (let [conn (fresh-book)
+        base (d/db conn)
+        w (world-of conn)]
+    (d/transact w [{:kontor.payment-term/code "NET9" :kontor.payment-term/net-days 9}])
+    (sell! w 100 #inst "2026-03-01" {:external-id "due" :due-date #inst "2026-03-10"})
+    (sell! w 5 #inst "2026-03-02" {:external-id "tax" :settles-tax :de/ust})
+    (d/transact w [[:db/add [:kontor.transaction/external-id "due"]
+                    :kontor.transaction/payment-term [:kontor.payment-term/code "NET9"]]])
+    (st/stamp! conn (st/extract base (d/db w)))
+    (let [t #(d/entity (d/db conn) [:kontor.transaction/external-id %])]
+      (is (= #inst "2026-03-10" (:kontor.transaction/due-date (t "due"))))
+      (is (= 9 (:kontor.payment-term/net-days (:kontor.transaction/payment-term (t "due")))))
+      (is (= :de/ust (:kontor.transaction/settles-tax (t "tax")))))))
+
+(deftest an-actor-a-world-registered-is-replayed
+  (let [conn (fresh-book)
+        base (d/db conn)
+        w (world-of conn)]
+    (actor/register-actor! w {:uid "sarah" :name "Sarah" :kind :human})
+    (sell! w 100 #inst "2026-03-01" {:actor "sarah"})
+    (st/stamp! conn (st/extract base (d/db w)))
+    (let [t (d/q '[:find ?t . :where [?t :kontor.transaction/journal _]] (d/db conn))]
+      (is (= ["sarah" "Sarah"]
+             ((juxt :kontor.actor/uid :kontor.actor/name)
+              (:kontor.transaction/posted-by (d/entity (d/db conn) t))))))))

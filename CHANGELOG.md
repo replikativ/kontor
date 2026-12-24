@@ -21,6 +21,30 @@ incompatible changes are called out explicitly.
   accounting validation. `kontor.resource` continues to use those same values;
   resource authorization and writer invariants are unchanged.
 
+- `:kontor.transaction/settles-tax` marks an entry that pays (or is refunded)
+  a tax, e.g. `:ca/gst-hst`. Set it with the `:settles-tax` option of the
+  `kontor.book` verbs or of `commit-match!`. Tax returns and the Canadian
+  payroll remittances leave such entries out. An existing book needs the
+  kernel schema installed again before it can use the attribute.
+- `kontor.book` entries accept `:due-date`.
+- GST/HST returns and payroll remittances list `:to-review`: entries that look
+  like tax payments nobody marked.
+
+### Fixed
+
+- Paying one period's GST/HST or payroll withholdings no longer lowers what the
+  next period owes, once the payment is marked `:settles-tax`. Applies to every
+  return built on the `:tax-tags` report engine.
+- Canadian payroll remittances (PD7A, TPZ-1015): due dates were one period late,
+  the fourth quarter threw, and a payday on the first day of the period was left
+  out. A period whose reversals exceed its accruals is now reported as a credit
+  instead of a debt.
+- An invoice's due date, discount deadline and payment term reach the entry that
+  posts it. Aging counted a 30-day invoice as overdue after one day.
+- `kontor.settlement` refuses what it used to drop silently: deleted facts,
+  payments allocated by hand, and lines or postings added to documents of the
+  base. It now carries payment terms and newly registered actors.
+
 ### Cleanup
 - Internal research notes (189 files) and development-history docs
   moved out of the public repo into a local-only `.internal/`

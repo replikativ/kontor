@@ -179,6 +179,15 @@
         (is (= 100M (:amount (:fss b))))
         (is (= 800M (:amount (:total b))))))))
 
+(deftest tpz1015-due-date-counts-from-the-period-s-last-day
+  (let [conn (bootstrap-db)
+        due (fn [remitter-type start end]
+              (:due-date (tpz/tpz1015-period-due
+                          conn {:period-start start :period-end end :remitter-type remitter-type})))]
+    (is (= #inst "2026-06-15" (due :monthly #inst "2026-05-01" #inst "2026-06-01")))
+    (is (= #inst "2026-05-25" (due :twice-monthly #inst "2026-05-01" #inst "2026-05-16")))
+    (is (= #inst "2027-01-15" (due :annual #inst "2026-01-01" #inst "2027-01-01")))))
+
 ;; ============================================================================
 ;; tpz1015-audit-doc-tx-data
 ;; ============================================================================

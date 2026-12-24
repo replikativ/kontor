@@ -10,6 +10,7 @@
             [kontor.l10n-de.invoice :as inv-de]
             [kontor.banking.payment-term :as pt]
             [kontor.numbering :as numbering]
+            [kontor.reporting.aging :as aging]
             [kontor.settlement :as st]))
 
 (def ^:private jan-1 #inst "2025-01-01T00:00:00Z")
@@ -63,6 +64,16 @@
       (is (= "beleg-7f3a" (:kontor.invoice/external-id a))))
     (is (numbering/gapless? (d/db conn) [:kontor.journal/code "INV"]))))
 
+(deftest a-sent-invoice-is-due-when-it-says
+  (let [conn (bootstrap true)
+        sent (create-and-send! conn "net-30" #inst "2025-03-01T00:00:00Z")
+        row (fn [as-of] (first (aging/aging-rows (d/db conn) #{"1200"} :as-of as-of)))]
+    (is (= #inst "2025-03-31T00:00:00Z"
+           (:kontor.invoice/due-date sent)
+           (:kontor.transaction/due-date (:kontor.invoice/transaction sent))))
+    (is (= :not-yet-due (:bucket (row #inst "2025-03-06T00:00:00Z"))))
+    (is (= 1 (:days-overdue (row #inst "2025-04-01T00:00:00Z"))))))
+
 (deftest a-draft-has-no-number
   (let [conn (bootstrap true)]
     (invoice/create! conn
@@ -114,6 +125,11 @@
         (is (= "RE/2025/0002" (:kontor.invoice/number sent)))
         (is (= :sent (:kontor.invoice/status sent)))
         (is (some? (:kontor.invoice/transaction sent)) "linked to its replayed posting")
+        (is (= #inst "2025-04-01T00:00:00Z"
+               (:kontor.transaction/due-date (:kontor.invoice/transaction sent)))
+            "with the terms it was sent on")
+        (is (= "NET30" (:kontor.payment-term/code
+                        (:kontor.transaction/payment-term (:kontor.invoice/transaction sent)))))
         (is (= :draft (:kontor.invoice/status draft)))
         (is (nil? (:kontor.invoice/number draft)))
         (is (= 1 (count (:kontor.invoice/lines draft)))))
