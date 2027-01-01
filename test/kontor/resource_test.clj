@@ -507,15 +507,17 @@
                               :resources {unit 100M}})
     (let [mint-tx (:transaction (resource/receipt conn mint-id))
           grant-tx (:transaction (resource/receipt conn grant-id))]
-      (doseq [tx-data [[[:db/purge mint-tx]]
+      (doseq [tx-data [[[:db.purge/entity mint-tx]]
                        [[:db/retractEntity grant-tx]]
                        [[:db/add grant-tx :kontor.transaction/state :cancelled]]
                        [[:db/add grant-tx :kontor.resource-transfer/kind :mint]]
                        [{:db/id (resource/account-ref resource/source-id)
                          :kontor.resource-account/kind :wallet}]]]
         (is (some? (governor-error conn tx-data))))
-      (let [report (dc/with @conn [[:db/purge mint-tx]])]
-        (is (contains? (:datahike/tx-ops report) :db/purge))
+      (doseq [op [[:db.purge/entity mint-tx]
+                  [:db/purge mint-tx :kontor.resource-transfer/id mint-id]]
+              :let [report (dc/with @conn [op])]]
+        (is (contains? (:datahike/tx-ops report) (first op)))
         (is (seq (resource-validate/immutable-history-violations report)))
         (is (= :kontor.resource/immutable-history
                (:type (ex-data
@@ -524,17 +526,17 @@
                          nil
                          (catch clojure.lang.ExceptionInfo error error)))))))
       (is (seq (resource-validate/immutable-tx-data-violations
-                @conn [[:db/purge mint-tx]])))
+                @conn [[:db.purge/entity mint-tx]])))
       ;; Whole-entity deletion also retracts inbound refs. An owner therefore
       ;; cannot be purged out from under an established wallet.
       (is (seq (resource-validate/immutable-tx-data-violations
-                @conn [[:db/purge [:kontor.actor/uid "wallet-owner"]]])))
+                @conn [[:db.purge/entity [:kontor.actor/uid "wallet-owner"]]])))
       ;; The public gate must refuse the destructive intent. Depending on the
       ;; Datahike preflight seam it may surface the resource error or the
       ;; substrate's temporal-purge refusal; either way no write can commit.
       (is (some? (deepest-cause
                   (try
-                    (gate/transact-with-validation conn [[:db/purge mint-tx]])
+                    (gate/transact-with-validation conn [[:db.purge/entity mint-tx]])
                     nil
                     (catch Throwable error error)))))
       (is (= :kontor.resource/immutable-history
@@ -596,9 +598,9 @@
     (let [tx (:transaction (resource/receipt conn mint-id))
           report (dc/with @conn
                           [[:db.fn/call
-                            (fn [_] [[:db/purge tx]])]])]
+                            (fn [_] [[:db.purge/entity tx]])]])]
       (is (contains? (:datahike/tx-ops report) :db.fn/call))
-      (is (contains? (:datahike/tx-ops report) :db/purge))
+      (is (contains? (:datahike/tx-ops report) :db.purge/entity))
       (is (seq (resource-validate/immutable-history-violations report))))))
 
 (deftest ordinary-financial-accounts-do-not-acquire-a-no-overdraft-policy
@@ -793,7 +795,7 @@
                       (try
                         @(d/transact conn
                                      [[:db.fn/call
-                                       (fn [_] [[:db/purge mint-tx]])]])
+                                       (fn [_] [[:db.purge/entity mint-tx]])]])
                         nil
                         (catch Throwable error error)))))))))
         (resource/allocate! conn {:id (random-uuid)
