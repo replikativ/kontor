@@ -313,6 +313,13 @@
                 :tempids (get -1))]
     (period/close! conn jan {:pre-checks (constantly [])})
     (period/seal! conn jan)
+    (testing "retracting the seal itself is judged against db-before"
+      (let [db @conn
+            seal (:kontor.period/sealed-at (d/entity db jan))
+            report (dc/with db [[:db/retract jan :kontor.period/sealed-at seal]])]
+        (is (nil? (:kontor.period/sealed-at (d/entity (:db-after report) jan))))
+        (is (= [{:eid jan :attr :kontor.period/sealed-at}]
+               (gov/sealed-period-violations report)))))
     (testing "touching the sealed period entity is REFUSED"
       (is (= :kontor.period/sealed-write-attempt
              (try (gov/validate-report
