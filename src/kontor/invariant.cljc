@@ -64,6 +64,18 @@
     [?e :invariant/rule ?a]
     [?e :invariant/query ?q]])
 
+(defn queries-for
+  "Look up the rules triggered by a delta in one query. :invariant/rule
+   is unique. Callers retain their own attribute order for diagnostics."
+  [db attrs]
+  (when (seq attrs)
+    (into {} (d/q '[:find ?a ?q
+                    :in $ [?a ...]
+                    :where
+                    [?e :invariant/rule ?a]
+                    [?e :invariant/query ?q]]
+                  db attrs))))
+
 (def ^:dynamic *allowed-fns*
   "Whitelist of fn-symbols allowed inside an invariant query — every
    built-in datahike query fn plus `subquery`. Override via `binding`
@@ -356,7 +368,7 @@
    invalid invariant is caught up-front, not at first-fire."
   [conn tx-data]
   (let [attr-txs (mapcat spread-attrs tx-data)
-        attrs    (distinct (map first attr-txs))
+        attrs    (distinct (keep first attr-txs))
         db       @conn
         transition (delay (prepare-transition (d/with db tx-data) tx-data))]
     (doseq [[a tx] attr-txs
@@ -368,8 +380,9 @@
                        (map? tx)                            (:invariant/query tx))]]
       (assert-valid-query (edn/read-string v)))
 
-    (doseq [a attrs
-            :let  [inv-qs (d/q invariant-query db a)]
+    (doseq [:let [rules (queries-for db attrs)]
+            a attrs
+            :let  [inv-qs (get rules a)]
             :when inv-qs]
       (when-not (holds-on-transition? (edn/read-string inv-qs) @transition)
         ;; Name the rule + surface the offending values, so the exception is

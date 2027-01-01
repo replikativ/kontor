@@ -128,6 +128,33 @@
         (is (= [] (gov/invariant-violations keyed)))
         (is (= 1 @calls))))))
 
+(deftest unkeyed-delta-bounds-rule-and-period-queries
+  (let [db @(core/create-test-db)
+        report (dc/with db (mapv (fn [i] {:kontor.account/path (str "Unsealed:" i)
+                                          :kontor.account/type :asset
+                                          :kontor.account/active true})
+                                 (range 32)))
+        calls (atom 0)
+        query d/q]
+    (with-redefs [d/q (fn [& args] (swap! calls inc) (apply query args))]
+      (is (= [] (gov/sealed-period-violations report)))
+      (is (= [] (gov/invariant-violations report))))
+    (is (<= @calls 2) "At most one query per family, independent of delta size")))
+
+(deftest writer-uses-the-rule-set-after-the-write
+  (let [db @(core/create-test-db)
+        rule '[:find ?ok . :in $before $after $empty+txs $txs
+               :where [$after ?ok :kontor.account/path "absent"]]
+        account {:kontor.account/path "New" :kontor.account/active true}
+        report (dc/with db [account
+                            {:invariant/rule :kontor.account/path
+                             :invariant/query (pr-str rule)}
+                            {:invariant/rule :kontor.account/active
+                             :invariant/query (pr-str rule)}])]
+    (is (= #{:kontor.account/path :kontor.account/active}
+           (set (map :attribute (gov/invariant-violations report)))))
+    (is (= [] (gov/invariant-violations (dc/with db [account]))))))
+
 (deftest violation-fns-are-pure-over-the-report
   (let [{:keys [conn]} (setup)
         good (dc/with @conn (build/entry-tx-data {:debit-account cash :credit-account rev :amount 7
@@ -298,6 +325,11 @@
                                        :kontor.period/start #inst "2026-02-01"
                                        :kontor.period/end   #inst "2026-03-01"}])
                     :tempids (get -1))]
+        (testing "mixed writes include the sealed retraction only once"
+          (let [report (dc/with @conn [{:db/id feb :kontor.period/name "February"}
+                                       {:db/id jan :kontor.period/start #inst "2026-01-02"}])]
+            (is (= [{:eid jan :attr :kontor.period/start}]
+                   (gov/sealed-period-violations report)))))
         (is (nil? (gov/validate-report
                    (dc/with @conn [{:db/id feb :kontor.period/name "February"}]))))))))
 
