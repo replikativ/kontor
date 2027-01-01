@@ -50,6 +50,8 @@ incompatible changes are called out explicitly.
   base. It now carries payment terms and newly registered actors.
 
 ### Cleanup
+- Resource history checks resolve protection once per entity in each writer
+  report. Every changed fact and posting target still receives validation.
 - Internal research notes (189 files) and development-history docs
   moved out of the public repo into a local-only `.internal/`
   directory; the substrate ADRs in `doc/decisions.md` remain the
