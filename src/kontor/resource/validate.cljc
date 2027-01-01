@@ -96,8 +96,6 @@
    (d/q '[:find ?e .
           :where [?e :kontor.resource-account/id]] db)))
 
-(declare resource-protected-eid?)
-
 (defn- kontor-semantic-attr?
   "Kontor-owned facts are part of a sealed resource entity's semantics.
 
@@ -120,14 +118,14 @@
    The posting case is deliberately based on the transaction target: a fresh
    posting has no identity in `db-before`, but linking it to an established
    receipt would otherwise extend a prior mint/grant with new coordinates."
-  [db-before tx-data]
+  [db-before protected? tx-data]
   (into []
         (keep (fn [datom]
                 (when (and (:added datom)
                            (or (and (= :kontor.posting/transaction (:a datom))
                                     (established-transfer? db-before (:v datom)))
                                (and (kontor-semantic-attr? (:a datom))
-                                    (resource-protected-eid? db-before (:e datom)))))
+                                    (protected? (:e datom)))))
                   {:entity (:e datom) :attribute (:a datom)
                    :value (:v datom) :tx (:tx datom)
                    :operation :append-to-sealed-resource})))
@@ -182,7 +180,11 @@
    backstop and also catches purge-and-recreate attempts."
   [{:keys [db-before db-after tx-data]
     tx-ops :datahike/tx-ops}]
-  (let [removed
+  (let [;; Protection depends only on the entity and the immutable pre-state.
+        ;; Share the lookup across facts, never across reports. Still check
+        ;; each posting's target and retain each violation in delta order.
+        protected? (memoize #(resource-protected-eid? db-before %))
+        removed
         (cond
           (nil? tx-ops)
           ;; Purge is invisible in Datahike's resolved datom delta. Running a
@@ -208,12 +210,12 @@
           :else
           (into []
                 (comp (filter #(false? (:added %)))
-                      (filter #(resource-protected-eid? db-before (:e %)))
+                      (filter #(protected? (:e %)))
                       (map (fn [datom]
                              {:entity (:e datom) :attribute (:a datom)
                               :value (:v datom) :tx (:tx datom)})))
                 tx-data))]
-    (into removed (semantic-append-violations db-before tx-data))))
+    (into removed (semantic-append-violations db-before protected? tx-data))))
 
 (defn- unique-identity-attrs
   [db]

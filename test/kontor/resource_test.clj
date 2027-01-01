@@ -462,6 +462,40 @@
   ;; strips it before returning to callers.
   (dc/with @conn tx-data))
 
+(deftest resource-protection-is-resolved-once-per-entity-and-report
+  (let [{:keys [conn]} (setup)
+        wallet (random-uuid)
+        opening (resource/open-account-tx-data {:id wallet})
+        report (report-with-ops conn opening)
+        query d/q
+        check (fn [r]
+                (let [calls (atom 0)]
+                  (with-redefs [d/q (fn [& args]
+                                      (when (identical? (:db-before r) (second args))
+                                        (swap! calls inc))
+                                      (apply query args))]
+                    [(resource-validate/immutable-history-violations r) @calls])))
+        one (filter #(= :kontor.account/name (:a %)) (:tx-data report))]
+    (is (= 1 (count one)))
+    (let [[violations single] (check (assoc report :tx-data one))]
+      (is (empty? violations))
+      (is (pos? single))
+      (is (= [[] single] (check report))))
+    ;; The same id is now protected. A single membership lookup must still
+    ;; report every affected fact, including both sides of replacements.
+    (d/transact conn opening)
+    (let [changed (report-with-ops conn [{:db/id (resource/account-ref wallet)
+                                          :kontor.account/name "Edited"
+                                          :kontor.account/active false}])
+          [violations calls] (check changed)
+          [_ single] (check (update changed :tx-data #(remove :added %)))]
+      (is (pos? single))
+      (is (= single calls))
+      (is (= {:kontor.account/name 2 :kontor.account/active 2}
+             (frequencies (map :attribute violations))))
+      (is (= [nil nil :append-to-sealed-resource :append-to-sealed-resource]
+             (mapv :operation violations))))))
+
 (defn- governor-error [conn tx-data]
   (try
     (governance/validate-report (report-with-ops conn tx-data))
