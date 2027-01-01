@@ -309,12 +309,15 @@
    immutable, so even an assertion against it is refused (the pre-resolution
    `assert-no-write-on-sealed!` makes the same call)."
   [{:keys [db-before tx-data]}]
-  (vec
-   (distinct
-    (for [dd tx-data
-          :when (d/q '[:find ?x . :in $ ?e :where [?e :kontor.period/sealed-at ?x]]
-                     db-before (:e dd))]
-      {:eid (:e dd) :attr (:a dd)}))))
+  (let [eids (into #{} (map :e) tx-data)
+        sealed (when (seq eids)
+                 (set (d/q '[:find [?e ...] :in $ [?e ...]
+                             :where [?e :kontor.period/sealed-at _]]
+                           db-before eids)))]
+    (into [] (comp (filter #(contains? sealed (:e %)))
+                   (map (fn [dd] {:eid (:e dd) :attr (:a dd)}))
+                   (distinct))
+          tx-data)))
 
 ;; ============================================================================
 ;; legal hold, post-resolution
@@ -474,25 +477,17 @@
    the delta, against the resolved report sources ($before $after $empty+txs
    $txs). Returns `{:attribute :invariant}` for each that does not hold.
 
-   Resolves WHICH invariants apply before building the sources they need. That
-   ordering is the whole cost model: `report-empty+txs` builds an empty db over
-   the store's full schema and replays the delta into it, so it scales with the
-   SCHEMA, not with the delta. On a store carrying 574 user attributes it costs
-   1.14 ms — 72% of the 1.57 ms the whole call used to take for a 4-attribute
-   delta — while deciding that no invariant is keyed costs 0.05 ms. Since this
-   predicate runs in the writer on EVERY committed transaction, a store that
-   installs kontor's schema but registers no invariant over the attributes
-   actually being written — a room whose chat and wiki share the book's store —
-   used to pay that on every message. Now it pays only the relevance check.
+   Resolve registered rules once against db-after, including any installed
+   by this transaction. Build the full-schema replay only for a match.
 
    The short-circuit is a contract, not an incidental optimization; it is
    pinned by `short-circuits-source-construction-when-nothing-is-keyed` in
    `kontor.governance-test`."
   [{:keys [db-before db-after tx-data] :as report}]
   (let [attrs (into #{} (comp (filter :added) (map :a)) tx-data)
-        ;; Parse each invariant once here rather than twice per hit below.
+        rules (inv/queries-for db-after attrs)
         keyed (into [] (keep (fn [a]
-                               (when-let [q (d/q inv/invariant-query db-after a)]
+                               (when-let [q (get rules a)]
                                  [a (edn/read-string q)])))
                     attrs)]
     (if (empty? keyed)

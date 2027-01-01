@@ -32,6 +32,10 @@ incompatible changes are called out explicitly.
 
 ### Fixed
 
+- Transactions check sealed periods and registered invariants in at most
+  two lookup queries, even when a batch touches many entities and attributes.
+  Matching invariants still run against the full transition.
+
 - Paying one period's GST/HST or payroll withholdings no longer lowers what the
   next period owes, once the payment is marked `:settles-tax`. Applies to every
   return built on the `:tax-tags` report engine.
