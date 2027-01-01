@@ -32,8 +32,6 @@ incompatible changes are called out explicitly.
 
 ### Fixed
 
-- Retention uses Datahike's whole-entity purge operation when deleting
-  expired records. The datom purge operation requires an attribute.
 - Transactions check sealed periods and registered invariants in at most
   two lookup queries, even when a batch touches many entities and attributes.
   Matching invariants still run against the full transition.

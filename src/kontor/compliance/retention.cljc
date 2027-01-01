@@ -15,7 +15,7 @@
    the purge/anonymize tx-data through
    `[:db.fn/call kontor.validation/validate-and-apply …]`. That means
    the ADR-049 hold-middleware fires on every expiry action: `:purge`
-   is a `:db.purge/entity`, `:anonymize` is N `:db.purge/attribute` ops, both
+   is a `:db/purge`, `:anonymize` is N `:db.purge/attribute` ops, both
    of which the hold-middleware recognizes. The sweeper *structurally
    cannot* expire data under an active legal hold — even a buggy
    caller hitting `apply-expiry!` on a held entity gets the
@@ -376,7 +376,7 @@
    transact-with-validation`'s invariants-outside / structural-inside
    shape.
 
-   `:purge`     — `[:db.purge/entity entity-eid]`.
+   `:purge`     — `[:db/purge entity-eid]`.
    `:anonymize` — `[:db.purge/attribute entity-eid attr]` for each
                   field in the policy's `:anonymize-fields`. The row
                   survives; the PII fields are gone.
@@ -388,7 +388,7 @@
         tx-data
         (case action
           :purge
-          [[:db.purge/entity entity-eid]]
+          [[:db/purge entity-eid]]
 
           :anonymize
           (let [{:kontor.retention-policy/keys [anonymize-fields]}

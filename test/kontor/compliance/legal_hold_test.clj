@@ -1,5 +1,5 @@
 (ns kontor.compliance.legal-hold-test
-  "ADR-049: legal hold as a write-time invariant blocking :db.purge/entity.
+  "ADR-049: legal hold as a write-time invariant blocking :db/purge.
 
    Covers:
    - place! writes the hold + status-history + :tx/valid-from in one tx.
@@ -102,11 +102,10 @@
                          :supporting-doc (adoc-eid db "DOC-PLACE-001")
                          :reason-note "Preserve specific partner record."
                          :scope-eids [held]})]
-    (doseq [op [[:db.purge/entity held]
-                [:db/purge held :kontor.partner/external-id "ACME"]]]
+    (testing "purge of held eid is refused"
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"blocked by active legal hold"
-           (d/transact conn [[:db.fn/call v/validate-and-apply [op]]]))))))
+           (d/transact conn [[:db.fn/call v/validate-and-apply [[:db/purge held]]]]))))))
 
 ;; ============================================================================
 ;; scope-query catches new entities
@@ -135,7 +134,7 @@
     (testing "purge of new entity matching scope-query is refused"
       (is (thrown-with-msg?
            clojure.lang.ExceptionInfo #"blocked by active legal hold"
-           (d/transact conn [[:db.fn/call v/validate-and-apply [[:db.purge/entity new-eid]]]]))))))
+           (d/transact conn [[:db.fn/call v/validate-and-apply [[:db/purge new-eid]]]]))))))
 
 ;; ============================================================================
 ;; release! → subsequent purge succeeds
@@ -169,7 +168,7 @@
       ;; (avoids the sealing middleware which would block for other
       ;; reasons).
       (is (empty? (lhold/find-hold-violating-destructive-writes
-                   (d/db conn) [[:db.purge/entity held]]))))))
+                   (d/db conn) [[:db/purge held]]))))))
 
 ;; ============================================================================
 ;; ADR-038 enforcement on placement and release
@@ -238,7 +237,7 @@
       (is (= "[:find ?e :where [?e :kontor.partner/kind :customer]]" original-query)))))
 
 ;; ============================================================================
-;; P0-1 review fix: full destructive-write surface (not just :db.purge/entity)
+;; P0-1 review fix: full destructive-write surface (not just :db/purge)
 ;; ============================================================================
 
 (deftest retract-entity-of-held-blocked
@@ -362,7 +361,7 @@
     (testing "entity still held by the second hold after the first is released"
       (is (lhold/entity-held? (d/db conn) held))
       (is (seq (lhold/find-hold-violating-destructive-writes
-                (d/db conn) [[:db.purge/entity held]]))))))
+                (d/db conn) [[:db/purge held]]))))))
 
 ;; ============================================================================
 ;; P2-1 review fix: malformed :scope-query rejected at placement

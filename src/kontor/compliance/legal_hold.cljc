@@ -320,7 +320,8 @@
 
 (def ^:private destructive-ops
   "datahike tx-op keywords that destroy data on an *existing* entity.
-   Entity-level checks (eid in slot 1), including single-datom purges."
+   Whole-entity forms (eid in slot 1) — the actual datahike purge +
+   retract surface (see datahike.db.transaction `transact-tx-data`):"
   #{:db/purge :db.purge/entity :db/retractEntity :db.fn/retractEntity})
 
 (def ^:private destructive-attr-ops
@@ -331,10 +332,10 @@
 (defn- destructive-targets
   "Walk `tx-data`; return a seq of `{:tx :eid :form :attr}` for every
    form that destroys data on an existing entity — datahike's full
-   purge + retract surface, not just `[:db.purge/entity eid]` (P0-1).
+   purge + retract surface, not just `[:db/purge eid]` (P0-1).
 
-   Whole-entity forms and single-datom purges (`:db/purge`) are checked
-   by entity and carry no `:attr` in the diagnostic.
+   Whole-entity forms (`:db/purge`, `:db.purge/entity`,
+   `:db/retractEntity`, `:db.fn/retractEntity`) carry no `:attr`.
    Attribute-level forms (`:db.purge/attribute`, `:db/retract`) carry
    the attr in slot 2.
 
