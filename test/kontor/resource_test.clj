@@ -474,20 +474,23 @@
                                       (when (identical? (:db-before r) (second args))
                                         (swap! calls inc))
                                       (apply query args))]
-                    (is (empty? (resource-validate/immutable-history-violations r))))
-                  @calls))
+                    [(resource-validate/immutable-history-violations r) @calls])))
         one (filter #(= :kontor.account/name (:a %)) (:tx-data report))]
     (is (= 1 (count one)))
-    (let [single (check (assoc report :tx-data one))]
+    (let [[violations single] (check (assoc report :tx-data one))]
+      (is (empty? violations))
       (is (pos? single))
-      (is (= single (check report))))
+      (is (= [[] single] (check report))))
     ;; The same id is now protected. A single membership lookup must still
     ;; report every affected fact, including both sides of replacements.
     (d/transact conn opening)
     (let [changed (report-with-ops conn [{:db/id (resource/account-ref wallet)
                                           :kontor.account/name "Edited"
                                           :kontor.account/active false}])
-          violations (resource-validate/immutable-history-violations changed)]
+          [violations calls] (check changed)
+          [_ single] (check (update changed :tx-data #(remove :added %)))]
+      (is (pos? single))
+      (is (= single calls))
       (is (= {:kontor.account/name 2 :kontor.account/active 2}
              (frequencies (map :attribute violations))))
       (is (= [nil nil :append-to-sealed-resource :append-to-sealed-resource]
