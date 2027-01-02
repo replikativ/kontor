@@ -8,6 +8,7 @@
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [datahike.api :as d]
+            [datahike.db.interface :as dbi]
             [kontor.money :as money]))
 
 (def resource-ledger-code "resource")
@@ -82,13 +83,29 @@
                eids))
     #{}))
 
-(defn- entity-has-attr?
+(defn- entity-value
+  "Point read of a cardinality-one fact. Strict books can install a subset
+   of the schema. Datahike rejects index probes for undeclared attributes."
   [db eid attr]
-  (boolean
-   (d/q '[:find ?e .
-          :in $ ?e ?attr
-          :where [?e ?attr _]]
-        db eid attr)))
+  (when (or (contains? (dbi/-schema db) attr)
+            (not= :write (:schema-flexibility (dbi/-config db))))
+    (:v (first (d/datoms db :eavt eid attr)))))
+
+(defn- may-reference?
+  "Only a reference attribute guarantees a reverse index. Otherwise let
+   the query handle the book's schema."
+  [db attr eid]
+  (or (not= :db.type/ref (get-in (dbi/-schema db) [attr :db/valueType]))
+      (seq (d/datoms db :avet attr eid))))
+
+(defn- posting-transaction
+  [db posting]
+  (entity-value db posting :kontor.posting/transaction))
+
+(defn- resource-transfer?
+  [db transaction]
+  (and transaction
+       (some? (entity-value db transaction :kontor.resource-transfer/id))))
 
 (defn- resource-installed?
   [db]
@@ -109,8 +126,7 @@
 
 (defn- established-transfer?
   [db ref]
-  (when-let [eid (resolve-eid db ref)]
-    (entity-has-attr? db eid :kontor.resource-transfer/id)))
+  (resource-transfer? db (resolve-eid db ref)))
 
 (defn- semantic-append-violations
   "New semantic facts attached to already sealed resource history.
@@ -132,44 +148,35 @@
         tx-data))
 
 (defn- resource-protected-eid?
-  "Delta-local membership test for one retracted entity.
-
-   Purges use [[resource-protected-eids]] plus a full history comparison. For
-   ordinary reports this predicate keeps cost proportional to the retracted
-   delta instead of enumerating all prior transfers and postings."
+  "Membership in sealed history at db-before. Probe both directions from
+   the changed entity. An absent indexed ref rules out the corresponding
+   join. For a shared ledger, commodity or journal, keep the join in Datahike
+   to avoid chasing every ordinary posting back to its transaction."
   [db eid]
-  (or (entity-has-attr? db eid :kontor.resource-account/id)
-      (entity-has-attr? db eid :kontor.resource-transfer/id)
-      (boolean
-       (d/q '[:find ?posting .
-              :in $ ?posting
-              :where
-              [?posting :kontor.posting/transaction ?tx]
-              [?tx :kontor.resource-transfer/id]] db eid))
-      (boolean
-       (d/q '[:find ?posting .
-              :in $ ?referenced
-              :where
-              [?posting :kontor.posting/transaction ?tx]
-              [?tx :kontor.resource-transfer/id]
-              (or [?posting :kontor.posting/commodity ?referenced]
-                  [?posting :kontor.posting/ledger ?referenced])]
-            db eid))
-      (boolean
-       (d/q '[:find ?tx .
-              :in $ ?journal
-              :where
-              [?tx :kontor.resource-transfer/id]
-              [?tx :kontor.transaction/journal ?journal]] db eid))
-      (and (resource-installed? db)
-           (or (= resource-ledger-code
-                  (d/q '[:find ?code .
-                         :in $ ?e
-                         :where [?e :kontor.ledger/code ?code]] db eid))
-               (= "RESOURCE"
-                  (d/q '[:find ?code .
-                         :in $ ?e
-                         :where [?e :kontor.journal/code ?code]] db eid))))))
+  (or (some? (entity-value db eid :kontor.resource-account/id))
+      (resource-transfer? db eid)
+      (resource-transfer? db (posting-transaction db eid))
+      (and (or (may-reference? db :kontor.posting/commodity eid)
+               (may-reference? db :kontor.posting/ledger eid))
+           (boolean
+            (d/q '[:find ?posting .
+                   :in $ ?referenced
+                   :where
+                   [?posting :kontor.posting/transaction ?tx]
+                   [?tx :kontor.resource-transfer/id]
+                   (or [?posting :kontor.posting/commodity ?referenced]
+                       [?posting :kontor.posting/ledger ?referenced])]
+                 db eid)))
+      (and (may-reference? db :kontor.transaction/journal eid)
+           (boolean
+            (d/q '[:find ?tx .
+                   :in $ ?journal
+                   :where
+                   [?tx :kontor.resource-transfer/id]
+                   [?tx :kontor.transaction/journal ?journal]] db eid)))
+      (and (or (= resource-ledger-code (entity-value db eid :kontor.ledger/code))
+               (= "RESOURCE" (entity-value db eid :kontor.journal/code)))
+           (resource-installed? db))))
 
 (defn immutable-history-violations
   "Established resource facts present before but absent after a write.
@@ -540,18 +547,6 @@
             db-after accounts :kontor.resource-transfer/source)
            (postings-through-transaction-ref
             db-after accounts :kontor.resource-transfer/destination)])))
-
-(defn- posting-transaction
-  [db posting]
-  (d/q '[:find ?transaction .
-         :in $ ?posting
-         :where [?posting :kontor.posting/transaction ?transaction]]
-       db posting))
-
-(defn- resource-transfer?
-  [db transaction]
-  (and transaction
-       (entity-has-attr? db transaction :kontor.resource-transfer/id)))
 
 (defn unreceipted-posting-violations
   "Resource-ledger postings added without a resource-transfer receipt.
