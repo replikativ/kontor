@@ -51,7 +51,9 @@ incompatible changes are called out explicitly.
 
 ### Cleanup
 - Resource history checks resolve protection once per entity in each writer
-  report. Every changed fact and posting target still receives validation.
+  report. Ordinary changes probe the changed entity’s indexes
+  before joining to receipts. Every changed fact and posting target still
+  receives validation. Purges retain the full history comparison.
 - Internal research notes (189 files) and development-history docs
   moved out of the public repo into a local-only `.internal/`
   directory; the substrate ADRs in `doc/decisions.md` remain the

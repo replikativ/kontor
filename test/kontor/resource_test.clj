@@ -462,24 +462,56 @@
   ;; strips it before returning to callers.
   (dc/with @conn tx-data))
 
+(deftest protection-follows-receipts-through-reverse-references
+  ;; These targets are neither reserved nor resource entities themselves.
+  ;; A normal transaction also points at them before the receipt appears.
+  (let [conn (core/create-test-db)
+        {:keys [tempids]}
+        (d/transact conn [{:db/id -1 :kontor.journal/code "J"}
+                          {:db/id -2 :kontor.ledger/code "L"}
+                          {:db/id -3 :kontor.commodity/symbol "C"}
+                          {:db/id -4 :kontor.transaction/journal -1}
+                          {:db/id -5 :kontor.posting/transaction -4
+                           :kontor.posting/ledger -2 :kontor.posting/commodity -3}])
+        edits [[:db/add (tempids -1) :kontor.journal/code "J2"]
+               [:db/add (tempids -2) :kontor.ledger/code "L2"]
+               [:db/add (tempids -3) :kontor.commodity/symbol "C2"]]
+        violations #(resource-validate/immutable-history-violations
+                     (report-with-ops conn edits))]
+    (is (empty? (violations)))
+    (is (empty? (resource-validate/immutable-tx-data-violations @conn edits)))
+    (d/transact conn [{:db/id -1 :kontor.resource-transfer/id (random-uuid)
+                       :kontor.transaction/journal (tempids -1)}
+                      {:kontor.posting/transaction -1
+                       :kontor.posting/ledger (tempids -2)
+                       :kontor.posting/commodity (tempids -3)}])
+    (is (= (zipmap (map second edits) (repeat 2))
+           (frequencies (map :entity (violations)))))
+    (is (= 3 (count (resource-validate/immutable-tx-data-violations @conn edits))))))
+
 (deftest resource-protection-is-resolved-once-per-entity-and-report
   (let [{:keys [conn]} (setup)
         wallet (random-uuid)
         opening (resource/open-account-tx-data {:id wallet})
         report (report-with-ops conn opening)
-        query d/q
         check (fn [r]
-                (let [calls (atom 0)]
-                  (with-redefs [d/q (fn [& args]
-                                      (when (identical? (:db-before r) (second args))
-                                        (swap! calls inc))
-                                      (apply query args))]
-                    [(resource-validate/immutable-history-violations r) @calls])))
+                (let [calls (atom 0)
+                      protected? #'resource-validate/resource-protected-eid?
+                      resolve-protection @protected?]
+                  ;; Neither an unreferenced new account nor an existing
+                  ;; wallet needs a join, regardless of the number of facts.
+                  (with-redefs-fn
+                    {protected? (fn [db eid]
+                                  (is (identical? (:db-before r) db))
+                                  (swap! calls inc)
+                                  (resolve-protection db eid))
+                     #'d/q (fn [& _] (throw (ex-info "unexpected history join" {})))}
+                    (fn [] [(resource-validate/immutable-history-violations r) @calls]))))
         one (filter #(= :kontor.account/name (:a %)) (:tx-data report))]
     (is (= 1 (count one)))
     (let [[violations single] (check (assoc report :tx-data one))]
       (is (empty? violations))
-      (is (pos? single))
+      (is (= 1 single))
       (is (= [[] single] (check report))))
     ;; The same id is now protected. A single membership lookup must still
     ;; report every affected fact, including both sides of replacements.
@@ -489,7 +521,7 @@
                                           :kontor.account/active false}])
           [violations calls] (check changed)
           [_ single] (check (update changed :tx-data #(remove :added %)))]
-      (is (pos? single))
+      (is (= 1 single))
       (is (= single calls))
       (is (= {:kontor.account/name 2 :kontor.account/active 2}
              (frequencies (map :attribute violations))))
@@ -663,6 +695,16 @@
                      :kontor.posting/commodity [:kontor.commodity/symbol "USD"]
                      :kontor.posting/amount 10M :kontor.posting/display-type :product
                      :kontor.posting/posted-at #inst "2026-08-30"}]))))))
+
+(deftest installed-resource-names-are-protected-before-the-first-transfer
+  (let [{:keys [conn]} (setup)
+        report (report-with-ops conn [[:db/add resource/resource-ledger
+                                       :kontor.ledger/name "Changed"]
+                                      [:db/add resource/resource-journal
+                                       :kontor.journal/name "Changed"]])]
+    (is (= {:kontor.ledger/name 2 :kontor.journal/name 2}
+           (frequencies (map :attribute
+                             (resource-validate/immutable-history-violations report)))))))
 
 (deftest aggregate-schema-alone-does-not-protect-reserved-resource-names
   (let [conn (core/create-test-db)]
